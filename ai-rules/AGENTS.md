@@ -96,7 +96,9 @@ class ProductCreate(SQLModelBase):
 - Attach a constraint to the member it constrains, never to a union:
   `Unset | Annotated[int, Field(ge=1)]`, `bool | Annotated[int, Field(ge=1)]`.
   `Annotated[bool | int, Field(ge=1)]` and `Annotated[Unset | int, Field(ge=1)]`
-  raise `TypeError` at class creation (only `T | None` may carry it outside).
+  raise `TypeError` at class creation. Only a `T | None` written out in the
+  annotation may carry it outside, and only in front of validators: not from
+  outside a type alias of the union, not behind a `BeforeValidator` & co.
   If a validator turns a union into one type, declare that type instead.
 
 ```python

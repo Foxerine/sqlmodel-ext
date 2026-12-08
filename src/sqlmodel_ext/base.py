@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from typing import Any, Self, get_args, get_origin
 
-from pydantic import AliasChoices, BaseModel, model_validator
+from pydantic import AliasChoices, BaseModel, PlainSerializer, WrapSerializer, model_validator
 from pydantic import Field as PydanticField
 from pydantic._internal._generics import replace_types  # Internal API: Pydantic's own type-parameter substitution; same signature 2.12 - 2.14
 from pydantic._internal._known_annotated_metadata import (  # Internal API: Pydantic's own reading of constraint metadata; same signatures 2.12 - 2.14
@@ -461,25 +461,74 @@ _UNION_CONSTRAINTS: typing.Final = frozenset({'union_mode'})
 """The constraints Pydantic defines for a union itself; every other known constraint on a union is rejected."""
 
 
-def _is_unset_member(member: Any) -> bool:
-    """
-    Whether a union member is ``Unset``, also when spelled through ``Annotated`` or a non-generic type alias.
+_NULLABLE_PRESERVING_HOOKS: typing.Final = (PlainSerializer, WrapSerializer)
+"""
+Metadata with a schema hook that leaves a ``T | None`` schema nullable (measured, Pydantic 2.12 and 2.14).
 
-    Only ``Unset`` is looked through: a union containing it is rejected however
-    it is spelled. ``None`` is not -- Pydantic moves constraints onto ``T`` only
-    for a bare ``None`` member; ``int | Annotated[None, ...]`` is an ordinary
-    union to it, and a constraint on it fails at runtime with a bare ``TypeError``.
+Every other item with ``__get_pydantic_core_schema__`` -- the functional
+validators, custom types -- is taken to wrap the schema, so a constraint
+behind it is not moved onto ``T``.
+"""
+
+
+def _known_constraints(metadata: Sequence[Any]) -> list[str]:
+    """The constraints Pydantic knows among ``metadata``, except ``union_mode`` (meant for a union)."""
+    known, _ = collect_known_metadata(expand_grouped_metadata(metadata))
+    return sorted(name for name in known if name not in _UNION_CONSTRAINTS)
+
+
+def _expand_alias(annotation: Any, alias: typing.TypeAliasType) -> Any:
     """
-    seen: set[int] = set()  # ``type A = A`` would otherwise loop forever
-    while id(member) not in seen:
-        seen.add(id(member))
-        if get_origin(member) is typing.Annotated:
-            member = get_args(member)[0]
-        elif isinstance(member, typing.TypeAliasType):
-            member = member.__value__
+    The value of a PEP 695 alias annotation, with the arguments of ``Alias[...]`` substituted as Pydantic does.
+
+    A parameter left out (PEP 696 default) stays a type variable; with a
+    ``ParamSpec`` / ``TypeVarTuple`` parameter the value is returned as written.
+
+    :param annotation: ``alias`` itself, or ``alias[...]``
+    :param alias: the ``TypeAliasType``
+    """
+    value = alias.__value__
+    if alias is not annotation and all(isinstance(param, typing.TypeVar) for param in alias.__type_params__):
+        value = replace_types(value, {
+            param: arg for param, arg in zip(alias.__type_params__, get_args(annotation))
+            if isinstance(param, typing.TypeVar)
+        })
+    return value
+
+
+def _type_var_target(type_var: typing.TypeVar) -> Any:
+    """
+    The type Pydantic validates an unsubstituted type variable as, in Pydantic's order.
+
+    Its PEP 696 default (Python 3.13+), else the union of its constraints, else
+    its bound; ``None`` when it has none of them (validated as anything).
+    """
+    if sys.version_info >= (3, 13) and type_var.has_default():
+        # Statically unreachable at the checker's pythonVersion 3.12 (lowest supported); runs on 3.13+.
+        return type_var.__default__  # pyright: ignore[reportUnreachable]
+    if type_var.__constraints__:
+        # ``typing.Union`` rather than ``|``: constraints may be strings (forward references).
+        return TYPING_UNION[type_var.__constraints__]
+    return type_var.__bound__
+
+
+def _resolve(annotation: Any) -> Any:
+    """``annotation`` without the wrappers Pydantic looks through: ``Annotated``, PEP 695 aliases, type variables."""
+    seen: list[Any] = []  # compared by equality; ``type A = A`` would otherwise loop forever
+    while annotation not in seen:
+        seen.append(annotation)
+        origin = get_origin(annotation)
+        if origin is typing.Annotated:
+            annotation = get_args(annotation)[0]
+        elif isinstance(annotation, typing.TypeAliasType):
+            annotation = _expand_alias(annotation, annotation)
+        elif isinstance(origin, typing.TypeAliasType):
+            annotation = _expand_alias(annotation, origin)
+        elif isinstance(annotation, typing.TypeVar) and (target := _type_var_target(annotation)) is not None:
+            annotation = target
         else:
             break
-    return member is Unset
+    return annotation
 
 
 def _union_level_constraints(
@@ -513,20 +562,34 @@ def _union_level_constraints(
       ``Unset | Annotated[int, Field(ge=1)]``, which ``partial=True``
       generates as well and which behaves the same on every supported version.
 
-    Not reported: ``T | None`` (the constraints are checked on ``T`` instead)
-    and ``union_mode``, the one constraint meant for a union. Validators are
-    not constraints and are not reported themselves; a constraint behind a
-    validator that turns the union into one type is still reported, because
-    the declaration no longer says what the constraint applies to -- the fix
-    is to declare that one type.
+    Reported as well, because Pydantic does not move the constraint onto ``T``
+    there either (measured, 2.12 and 2.14; a ``None`` value then fails with a
+    bare ``TypeError``):
+
+    - a constraint applied from outside to a type alias whose value is a union,
+      even ``T | None`` (``type N = int | None``; ``Annotated[N, Field(ge=1)]``):
+      Pydantic validates the alias through a reference to its own schema and
+      applies the constraint to that schema as a whole;
+    - on ``T | None``, a constraint behind a validator or another schema hook
+      (``Annotated[str | None, BeforeValidator(f), Field(min_length=1)]``),
+      which wraps the nullable schema. ``PlainSerializer`` / ``WrapSerializer``
+      leave it nullable (``_NULLABLE_PRESERVING_HOOKS``).
+
+    Not reported: ``T | None`` with the constraints in front of any such hook
+    (they are checked on ``T`` instead), and ``union_mode``, the one constraint
+    meant for a union. Validators are not constraints themselves; a constraint
+    behind a validator that turns a union into one type is still reported --
+    the fix is to declare that one type.
 
     Looked through the way Pydantic resolves them: ``Annotated`` (its metadata
-    applies before the outer metadata), PEP 695 type aliases (a generic one
-    with its type arguments substituted; an alias annotation already being
-    expanded on the same path is not expanded again), unions, container
-    arguments, and an unsubstituted type variable (as its PEP 696 default on
-    Python 3.13+, else the union of its constraints, else its bound -- the
-    order Pydantic uses).
+    applies before the outer metadata), PEP 695 type aliases (``_expand_alias``;
+    an alias annotation already being expanded on the same path is not
+    expanded again), unions, container arguments, and unsubstituted type
+    variables (``_type_var_target``). ``Unset`` members are recognized through
+    all of these wrappers (a union containing ``Unset`` is rejected however it
+    is spelled); ``None`` only bare -- Pydantic moves constraints onto ``T`` for
+    a bare ``None`` member only, ``int | Annotated[None, ...]`` is an ordinary
+    union to it.
 
     :param annotation: a field's ``FieldInfo.annotation``, or any part of an annotation
     :param metadata: the metadata Pydantic applies to ``annotation`` (a field's ``FieldInfo.metadata``)
@@ -543,41 +606,43 @@ def _union_level_constraints(
         # 2.12 and 2.14) before this check runs.
         if annotation in expanding:
             return []
-        value = alias.__value__
-        if alias is not annotation and all(isinstance(param, typing.TypeVar) for param in alias.__type_params__):
-            # ``Alias[int]``: Pydantic substitutes the type parameters before
-            # validating. A parameter left out (PEP 696 default) stays a type
-            # variable and is resolved below; with a ``ParamSpec`` /
-            # ``TypeVarTuple`` parameter the value is checked as written.
-            value = replace_types(value, {
-                param: arg for param, arg in zip(alias.__type_params__, get_args(annotation))
-                if isinstance(param, typing.TypeVar)
-            })
-        return _union_level_constraints(value, metadata, (*expanding, annotation))
+        value = _expand_alias(annotation, alias)
+        found: list[tuple[Any, list[str]]] = []
+        names = _known_constraints(metadata)
+        value_origin = get_origin(_resolve(value))
+        if names and (value_origin is types.UnionType or value_origin is TYPING_UNION):
+            found.append((annotation, names))
+        found.extend(_union_level_constraints(value, (), (*expanding, annotation)))
+        return found
     if isinstance(annotation, typing.TypeVar):
-        if sys.version_info >= (3, 13) and annotation.has_default():
-            # Statically unreachable at the checker's pythonVersion 3.12 (lowest supported); runs on 3.13+.
-            return _union_level_constraints(annotation.__default__, metadata, expanding)  # pyright: ignore[reportUnreachable]
-        if annotation.__constraints__:
-            # ``typing.Union`` rather than ``|``: constraints may be strings (forward references).
-            return _union_level_constraints(TYPING_UNION[annotation.__constraints__], metadata, expanding)
-        if annotation.__bound__ is not None:
-            return _union_level_constraints(annotation.__bound__, metadata, expanding)
-        return []
+        target = _type_var_target(annotation)
+        return [] if target is None else _union_level_constraints(target, metadata, expanding)
     if origin is typing.Annotated:
         inner, *inner_metadata = get_args(annotation)
         return _union_level_constraints(inner, [*inner_metadata, *metadata], expanding)
     args = get_args(annotation)
-    found: list[tuple[Any, list[str]]] = []
+    found = []
     if origin is types.UnionType or origin is TYPING_UNION:
-        known, _ = collect_known_metadata(expand_grouped_metadata(metadata))
-        names = sorted(name for name in known if name not in _UNION_CONSTRAINTS)
-        unset_flags = [_is_unset_member(arg) for arg in args]
+        unset_flags = [_resolve(arg) is Unset for arg in args]
         members = [arg for arg, is_unset in zip(args, unset_flags) if arg is not type(None) and not is_unset]
-        has_unset = any(unset_flags)
-        if names and len(members) == 1 and not has_unset:
-            # ``T | None``: Pydantic applies the constraints to ``T``, which may itself be a union.
-            return _union_level_constraints(members[0], metadata, expanding)
+        if len(members) == 1 and not any(unset_flags):
+            # ``T | None``: the constraints in front of the first schema hook
+            # are checked on ``T`` (which may itself be a union); the ones
+            # behind it apply to the whole value.
+            cut = next(
+                (
+                    index for index, item in enumerate(metadata)
+                    if hasattr(item, '__get_pydantic_core_schema__')
+                    and not isinstance(item, _NULLABLE_PRESERVING_HOOKS)
+                ),
+                len(metadata),
+            )
+            names = _known_constraints(metadata[cut:])
+            if names:
+                found.append((annotation, names))
+            found.extend(_union_level_constraints(members[0], metadata[:cut], expanding))
+            return found
+        names = _known_constraints(metadata)
         if names:
             found.append((annotation, names))
     elif origin is typing.Literal:
@@ -2200,8 +2265,10 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
                     + f"union {union!r}. Pydantic cannot tell which member is meant: it checks the "
                     + "validated value generically, and the JSON schema does not carry the constraint "
                     + "in a standard form. Attach each constraint to the member it constrains, e.g. "
-                    + "`Unset | Annotated[int, Field(ge=1)]` or `bool | Annotated[int, Field(ge=1)]`; "
-                    + "if a validator turns the union into one type, declare that type instead of the union."
+                    + "`Unset | Annotated[int, Field(ge=1)]` or `bool | Annotated[int, Field(ge=1)]`. "
+                    + "`T | None` may carry it outside, but not from outside a type alias of the union "
+                    + "and not behind a validator. If a validator turns the union into one type, "
+                    + "declare that type instead of the union."
                 )
 
     @typing.override

@@ -30,13 +30,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - a union containing `Unset` (`Annotated[Unset | int, Field(ge=1)]`). On Pydantic 2.12 its
     JSON schema carried `"ge"` instead of `"minimum"`; from 2.13 on Pydantic moves the
     constraint onto the member. Write `Unset | Annotated[int, Field(ge=1)]`, the shape
-    `partial=True` already generates.
+    `partial=True` already generates;
+  - `T | None` where Pydantic does not move the constraint onto `T` either, so a `None`
+    value failed with a bare `TypeError`: a constraint applied from outside to a type alias
+    of the union (`type N = int | None`; `Annotated[N, Field(ge=1)]`), and a constraint
+    behind a validator (`Annotated[str | None, BeforeValidator(f), Field(min_length=1)]`).
 
-  `T | None` with the constraint outside (`Annotated[int | None, Field(ge=1)]`) and
-  `union_mode` stay allowed. Nested positions, PEP 695 type aliases (generic ones with their
-  arguments substituted) and unsubstituted type variables are checked too
-  (`list[Annotated[bool | int, Field(ge=1)]]`). See "Constraints on a union" in the
-  `SQLModelBase` reference.
+  `T | None` written out with the constraint outside and in front of any validator
+  (`Annotated[int | None, Field(ge=1)]`) and `union_mode` stay allowed. Nested positions,
+  PEP 695 type aliases (generic ones with their arguments substituted) and unsubstituted
+  type variables are checked too (`list[Annotated[bool | int, Field(ge=1)]]`). See
+  "Constraints on a union" in the `SQLModelBase` reference.
 
 ### Fixed
 
@@ -49,10 +53,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Annotated` members (`Annotated[int, Field(ge=10)] | Annotated[str, Field(max_length=3)]`)
   the field type was rewritten to the first member alone (`int`). Such a field now keeps its
   declaration, as on a non-table class. Its column type comes from a field-level
-  `Field(sa_type=...)`, as with plain SQLModel: a declaration that relied on one member's
-  `sa_type` (`x: Annotated[int, Field(sa_type=BigInteger)] | str` with no field-level column
-  type) now fails at class creation with SQLModel's own "Cannot have a (non-optional) union
-  as a SQLAlchemy field" -- the error `x: Str64 | int` already raised.
+  `Field(sa_type=...)` / `Field(sa_column=...)`, as with plain SQLModel: a declaration that
+  relied on one member's column attributes (`x: Annotated[int, Field(sa_type=BigInteger)] | str`,
+  `x: Annotated[int, Field(sa_column=Column(JSON))] | str`, with no field-level column type)
+  now fails at class creation with SQLModel's own "Cannot have a (non-optional) union as a
+  SQLAlchemy field" -- the error `x: Str64 | int` already raised.
 
 ## [0.5.5]
 
