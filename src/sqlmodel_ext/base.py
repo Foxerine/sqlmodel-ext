@@ -15,9 +15,7 @@ Provides a smart metaclass that handles:
 import ast
 import copy
 import dataclasses
-import functools
 import logging
-import operator
 import re
 import sys
 import inspect
@@ -463,13 +461,14 @@ _UNION_CONSTRAINTS: typing.Final = frozenset({'union_mode'})
 """The constraints Pydantic defines for a union itself; every other known constraint on a union is rejected."""
 
 
-def _bare_member(member: Any) -> Any:
+def _is_unset_member(member: Any) -> bool:
     """
-    A union member without its ``Annotated`` and non-generic type alias wrappers.
+    Whether a union member is ``Unset``, also when spelled through ``Annotated`` or a non-generic type alias.
 
-    Used only to recognize ``None`` / ``Unset`` members spelled through a
-    wrapper (``Annotated[Unset, ...]``, ``type Maybe = Unset``); the member
-    itself, with its metadata, is what gets checked.
+    Only ``Unset`` is looked through: a union containing it is rejected however
+    it is spelled. ``None`` is not -- Pydantic moves constraints onto ``T`` only
+    for a bare ``None`` member; ``int | Annotated[None, ...]`` is an ordinary
+    union to it, and a constraint on it fails at runtime with a bare ``TypeError``.
     """
     seen: set[int] = set()  # ``type A = A`` would otherwise loop forever
     while id(member) not in seen:
@@ -480,13 +479,13 @@ def _bare_member(member: Any) -> Any:
             member = member.__value__
         else:
             break
-    return member
+    return member is Unset
 
 
 def _union_level_constraints(
         annotation: Any,
         metadata: Sequence[Any] = (),
-        expanding: tuple[typing.TypeAliasType, ...] = (),
+        expanding: tuple[Any, ...] = (),
 ) -> list[tuple[Any, list[str]]]:
     """
     Every place in the annotation tree where a value constraint is attached to a union instead of to one of its members.
@@ -523,42 +522,45 @@ def _union_level_constraints(
 
     Looked through the way Pydantic resolves them: ``Annotated`` (its metadata
     applies before the outer metadata), PEP 695 type aliases (a generic one
-    with its type arguments substituted; a recursive one is not expanded
-    again on the same path), unions, container arguments, and an
-    unsubstituted type variable (as the union of its constraints, else as its
-    bound; a PEP 696 default, which Pydantic would use first, is only looked
-    at on Python 3.13+).
+    with its type arguments substituted; an alias annotation already being
+    expanded on the same path is not expanded again), unions, container
+    arguments, and an unsubstituted type variable (as its PEP 696 default on
+    Python 3.13+, else the union of its constraints, else its bound -- the
+    order Pydantic uses).
 
     :param annotation: a field's ``FieldInfo.annotation``, or any part of an annotation
     :param metadata: the metadata Pydantic applies to ``annotation`` (a field's ``FieldInfo.metadata``)
-    :param expanding: the type aliases being expanded on the current path
+    :param expanding: the alias annotations (``Json``, ``Tree[int]``) being expanded on the current path
     :returns: ``(union, constraint names)`` for each offending place, outermost first
     """
     origin = get_origin(annotation)
     alias = annotation if isinstance(annotation, typing.TypeAliasType) else origin
     if isinstance(alias, typing.TypeAliasType):
-        if alias in expanding:
+        # Compared by equality, so ``Tree[int]`` met again inside ``Tree[int]``
+        # stops while ``Wrap[Wrap[int]]`` expands both levels. An alias whose
+        # arguments grow on every level (``type G[T] = G[list[T]] | T``) never
+        # repeats, but Pydantic fails on it with ``RecursionError`` (measured,
+        # 2.12 and 2.14) before this check runs.
+        if annotation in expanding:
             return []
         value = alias.__value__
-        if alias is not annotation:
-            # ``Alias[int]``: Pydantic substitutes the alias's type parameters
-            # before validating. Only type variables are substituted; with a
-            # ``ParamSpec`` / ``TypeVarTuple`` parameter the value is checked as written.
-            type_map = {
+        if alias is not annotation and all(isinstance(param, typing.TypeVar) for param in alias.__type_params__):
+            # ``Alias[int]``: Pydantic substitutes the type parameters before
+            # validating. A parameter left out (PEP 696 default) stays a type
+            # variable and is resolved below; with a ``ParamSpec`` /
+            # ``TypeVarTuple`` parameter the value is checked as written.
+            value = replace_types(value, {
                 param: arg for param, arg in zip(alias.__type_params__, get_args(annotation))
                 if isinstance(param, typing.TypeVar)
-            }
-            if len(type_map) == len(alias.__type_params__):
-                value = replace_types(value, type_map)
-        return _union_level_constraints(value, metadata, (*expanding, alias))
+            })
+        return _union_level_constraints(value, metadata, (*expanding, annotation))
     if isinstance(annotation, typing.TypeVar):
         if sys.version_info >= (3, 13) and annotation.has_default():
             # Statically unreachable at the checker's pythonVersion 3.12 (lowest supported); runs on 3.13+.
             return _union_level_constraints(annotation.__default__, metadata, expanding)  # pyright: ignore[reportUnreachable]
         if annotation.__constraints__:
-            return _union_level_constraints(
-                functools.reduce(operator.or_, annotation.__constraints__), metadata, expanding,
-            )
+            # ``typing.Union`` rather than ``|``: constraints may be strings (forward references).
+            return _union_level_constraints(TYPING_UNION[annotation.__constraints__], metadata, expanding)
         if annotation.__bound__ is not None:
             return _union_level_constraints(annotation.__bound__, metadata, expanding)
         return []
@@ -570,9 +572,9 @@ def _union_level_constraints(
     if origin is types.UnionType or origin is TYPING_UNION:
         known, _ = collect_known_metadata(expand_grouped_metadata(metadata))
         names = sorted(name for name in known if name not in _UNION_CONSTRAINTS)
-        bare_members = [_bare_member(arg) for arg in args]
-        members = [arg for arg, bare in zip(args, bare_members) if bare is not type(None) and bare is not Unset]
-        has_unset = any(bare is Unset for bare in bare_members)
+        unset_flags = [_is_unset_member(arg) for arg in args]
+        members = [arg for arg, is_unset in zip(args, unset_flags) if arg is not type(None) and not is_unset]
+        has_unset = any(unset_flags)
         if names and len(members) == 1 and not has_unset:
             # ``T | None``: Pydantic applies the constraints to ``T``, which may itself be a union.
             return _union_level_constraints(members[0], metadata, expanding)
