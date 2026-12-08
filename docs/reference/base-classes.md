@@ -94,7 +94,7 @@ def validate_list(cls, items: Sequence[Any]) -> list[Self]
 | `Annotated[Unset \| int, Field(ge=1)]`、`Annotated[Unset \| int \| None, Field(ge=1)]` | `TypeError`，改写成 `Unset \| Annotated[int, Field(ge=1)]`（与 `partial=True` 生成的形态相同） |
 | `Annotated[int \| None, Field(ge=1)]` | 允许：Pydantic 把约束放到 `int` 上检查 |
 | `Annotated[N, Field(ge=1)]`，其中 `type N = int \| None` | `TypeError`：从别名外面挂的约束，Pydantic 作用于别名的整个 schema，连 `None` 一起 |
-| `Annotated[str \| None, BeforeValidator(f), Field(min_length=1)]` | `TypeError`：校验器把可空 schema 包了一层，后面的约束不再放到 `str` 上。把约束放到校验器前面，或挂到成员上 |
+| `Annotated[str \| None, BeforeValidator(f), Field(min_length=1)]` | `TypeError`：校验器把可空 schema 包了一层，后面的约束不再放到 `str` 上。会包住 schema 的自定义类型同理；序列化器、`Tag`、`SerializeAsAny` 不会（检查时实际构造一次 schema 来判断）。把约束放到校验器前面，或挂到成员上 |
 | `Annotated[int \| str, pydantic.Field(union_mode='left_to_right')]` | 允许：`union_mode` 本来就是给联合用的（`sqlmodel.Field` 不接受这个参数） |
 
 上面被拒的两种 `T | None` 写法，不拒的话传 `None` 会在运行时抛裸 `TypeError`。嵌套位置、类型别名（泛型别名按实参代入）与类型变量同样检查（`list[Annotated[bool | int, Field(ge=1)]]`）。校验器不构成例外：即使前面有校验器把联合变成了单一类型，后面的约束照样拒绝——这时请直接声明那个类型，不要声明联合。

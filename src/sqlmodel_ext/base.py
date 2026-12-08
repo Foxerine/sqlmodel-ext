@@ -25,7 +25,7 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from typing import Any, Self, get_args, get_origin
 
-from pydantic import AliasChoices, BaseModel, PlainSerializer, WrapSerializer, model_validator
+from pydantic import AliasChoices, BaseModel, TypeAdapter, model_validator
 from pydantic import Field as PydanticField
 from pydantic._internal._generics import replace_types  # Internal API: Pydantic's own type-parameter substitution; same signature 2.12 - 2.14
 from pydantic._internal._known_annotated_metadata import (  # Internal API: Pydantic's own reading of constraint metadata; same signatures 2.12 - 2.14
@@ -461,14 +461,25 @@ _UNION_CONSTRAINTS: typing.Final = frozenset({'union_mode'})
 """The constraints Pydantic defines for a union itself; every other known constraint on a union is rejected."""
 
 
-_NULLABLE_PRESERVING_HOOKS: typing.Final = (PlainSerializer, WrapSerializer)
-"""
-Metadata with a schema hook that leaves a ``T | None`` schema nullable (measured, Pydantic 2.12 and 2.14).
+def _stays_nullable(union: Any, metadata: Sequence[Any]) -> bool:
+    """
+    Whether Pydantic's schema for ``union`` (a ``T | None``) is still the nullable one after ``metadata`` is applied.
 
-Every other item with ``__get_pydantic_core_schema__`` -- the functional
-validators, custom types -- is taken to wrap the schema, so a constraint
-behind it is not moved onto ``T``.
-"""
+    Pydantic moves a constraint onto ``T`` only while the schema it is applied
+    to is nullable. Whether a metadata item with a schema hook keeps it so
+    depends on the hook (a validator or a custom type wrapping it in a function
+    schema does not; ``PlainSerializer``, ``Tag``, ``SerializeAsAny`` do), so it
+    is measured by building the schema rather than guessed from the item's type.
+    ``FieldInfo`` items are left out: their constraints are already expanded
+    into ``metadata``, and their other attributes, which do not change the
+    schema type, would make Pydantic warn outside a model field.
+    """
+    items = [item for item in metadata if not isinstance(item, FieldInfo)]
+    annotated: Any = typing.Annotated[tuple([union, *items])]  # built at runtime, not a static type form
+    schema = TypeAdapter[Any](annotated).core_schema
+    if schema['type'] == 'definitions':  # only ever the outermost layer, when the type has references
+        schema = schema['schema']
+    return schema['type'] == 'nullable'
 
 
 def _known_constraints(metadata: Sequence[Any]) -> list[str]:
@@ -513,7 +524,7 @@ def _type_var_target(type_var: typing.TypeVar) -> Any:
 
 
 def _resolve(annotation: Any) -> Any:
-    """``annotation`` without the wrappers Pydantic looks through: ``Annotated``, PEP 695 aliases, type variables."""
+    """``annotation`` without the wrappers Pydantic looks through: ``Annotated``, PEP 695 aliases, type variables, ``NewType``."""
     seen: list[Any] = []  # compared by equality; ``type A = A`` would otherwise loop forever
     while annotation not in seen:
         seen.append(annotation)
@@ -526,6 +537,8 @@ def _resolve(annotation: Any) -> Any:
             annotation = _expand_alias(annotation, origin)
         elif isinstance(annotation, typing.TypeVar) and (target := _type_var_target(annotation)) is not None:
             annotation = target
+        elif isinstance(annotation, typing.NewType):
+            annotation = annotation.__supertype__
         else:
             break
     return annotation
@@ -570,22 +583,24 @@ def _union_level_constraints(
       even ``T | None`` (``type N = int | None``; ``Annotated[N, Field(ge=1)]``):
       Pydantic validates the alias through a reference to its own schema and
       applies the constraint to that schema as a whole;
-    - on ``T | None``, a constraint behind a validator or another schema hook
-      (``Annotated[str | None, BeforeValidator(f), Field(min_length=1)]``),
-      which wraps the nullable schema. ``PlainSerializer`` / ``WrapSerializer``
-      leave it nullable (``_NULLABLE_PRESERVING_HOOKS``).
+    - on ``T | None``, a constraint behind a metadata item that wraps the
+      nullable schema -- a validator
+      (``Annotated[str | None, BeforeValidator(f), Field(min_length=1)]``) or a
+      custom type doing the same. Whether an item with a schema hook wraps it
+      is measured (``_stays_nullable``), only when a constraint follows it.
 
-    Not reported: ``T | None`` with the constraints in front of any such hook
+    Not reported: ``T | None`` with the constraints in front of such an item
     (they are checked on ``T`` instead), and ``union_mode``, the one constraint
     meant for a union. Validators are not constraints themselves; a constraint
     behind a validator that turns a union into one type is still reported --
     the fix is to declare that one type.
 
     Looked through the way Pydantic resolves them: ``Annotated`` (its metadata
-    applies before the outer metadata), PEP 695 type aliases (``_expand_alias``;
-    an alias annotation already being expanded on the same path is not
-    expanded again), unions, container arguments, and unsubstituted type
-    variables (``_type_var_target``). ``Unset`` members are recognized through
+    applies before the outer metadata; ``GroupedMetadata`` is expanded the way
+    Pydantic expands it), PEP 695 type aliases (``_expand_alias``; an alias
+    annotation already being expanded on the same path is not expanded again),
+    unions, container arguments, unsubstituted type variables
+    (``_type_var_target``) and ``NewType``. ``Unset`` members are recognized through
     all of these wrappers (a union containing ``Unset`` is rejected however it
     is spelled); ``None`` only bare -- Pydantic moves constraints onto ``T`` for
     a bare ``None`` member only, ``int | Annotated[None, ...]`` is an ordinary
@@ -617,6 +632,9 @@ def _union_level_constraints(
     if isinstance(annotation, typing.TypeVar):
         target = _type_var_target(annotation)
         return [] if target is None else _union_level_constraints(target, metadata, expanding)
+    if isinstance(annotation, typing.NewType):
+        # Pydantic validates a ``NewType`` inline as its supertype.
+        return _union_level_constraints(annotation.__supertype__, metadata, expanding)
     if origin is typing.Annotated:
         inner, *inner_metadata = get_args(annotation)
         return _union_level_constraints(inner, [*inner_metadata, *metadata], expanding)
@@ -626,21 +644,23 @@ def _union_level_constraints(
         unset_flags = [_resolve(arg) is Unset for arg in args]
         members = [arg for arg, is_unset in zip(args, unset_flags) if arg is not type(None) and not is_unset]
         if len(members) == 1 and not any(unset_flags):
-            # ``T | None``: the constraints in front of the first schema hook
-            # are checked on ``T`` (which may itself be a union); the ones
-            # behind it apply to the whole value.
+            # ``T | None``: the constraints in front of the first item that
+            # wraps the nullable schema are checked on ``T`` (which may itself
+            # be a union); the ones behind it apply to the whole value.
+            expanded = list(expand_grouped_metadata(metadata))
             cut = next(
                 (
-                    index for index, item in enumerate(metadata)
+                    index + 1 for index, item in enumerate(expanded)
                     if hasattr(item, '__get_pydantic_core_schema__')
-                    and not isinstance(item, _NULLABLE_PRESERVING_HOOKS)
+                    and _known_constraints(expanded[index + 1:])
+                    and not _stays_nullable(annotation, expanded[:index + 1])
                 ),
-                len(metadata),
+                len(expanded),
             )
-            names = _known_constraints(metadata[cut:])
+            names = _known_constraints(expanded[cut:])
             if names:
                 found.append((annotation, names))
-            found.extend(_union_level_constraints(members[0], metadata[:cut], expanding))
+            found.extend(_union_level_constraints(members[0], expanded[:cut], expanding))
             return found
         names = _known_constraints(metadata)
         if names:

@@ -95,7 +95,7 @@ Since 0.5.0, using `all_fields_optional` raises `TypeError` at class creation. U
 | `Annotated[Unset \| int, Field(ge=1)]`, `Annotated[Unset \| int \| None, Field(ge=1)]` | `TypeError` — write `Unset \| Annotated[int, Field(ge=1)]` (the shape `partial=True` generates) |
 | `Annotated[int \| None, Field(ge=1)]` | allowed: Pydantic checks the constraint on `int` |
 | `Annotated[N, Field(ge=1)]` with `type N = int \| None` | `TypeError`: Pydantic applies a constraint from outside an alias to the alias's schema as a whole, `None` included |
-| `Annotated[str \| None, BeforeValidator(f), Field(min_length=1)]` | `TypeError`: the validator wraps the nullable schema, so the constraint behind it is no longer moved onto `str`. Put the constraint in front of the validator or on the member |
+| `Annotated[str \| None, BeforeValidator(f), Field(min_length=1)]` | `TypeError`: the validator wraps the nullable schema, so the constraint behind it is no longer moved onto `str`. The same holds for a custom type that wraps the schema; serializers, `Tag` and `SerializeAsAny` do not (the check builds the schema to see). Put the constraint in front of the validator or on the member |
 | `Annotated[int \| str, pydantic.Field(union_mode='left_to_right')]` | allowed: `union_mode` is meant for a union (`sqlmodel.Field` does not accept it) |
 
 In the rejected `T | None` cases a `None` value would otherwise fail at runtime with a bare `TypeError`. Nested positions, type aliases (generic ones with their arguments substituted) and type variables are checked too (`list[Annotated[bool | int, Field(ge=1)]]`). A validator does not exempt a constraint: one behind a validator that turns the union into one type is still rejected — declare that type instead of the union.
