@@ -87,6 +87,7 @@ assert max_length_of(Str64) == 64                                              #
 | 使用已删除的 `all_fields_optional` | 类创建时 `TypeError`，错误信息里附带迁移方法 |
 | `partial=True` 与 `table=True` 同时使用 | 类创建时 `TypeError`（`Unset` 无法入库） |
 | 在类体里声明 `oplock_version` | 类创建时 `TypeError`（该名字为乐观锁保留） |
+| 约束挂在联合上（`Annotated[bool \| int, Field(ge=1)]`、`Annotated[Unset \| int, Field(ge=1)]`） | 类创建时 `TypeError`（说不清约束的是哪个成员；应挂到那个成员上） |
 | 不可空字段收到 `null`（PATCH） | 校验时 422，而不是在数据库 NOT NULL 处 500 |
 | 给 Decimal 字段传 float | 校验时拒绝（float 已经丢了精度） |
 | Decimal 整数位超出列宽 | 校验时拒绝，而不是留给数据库 |

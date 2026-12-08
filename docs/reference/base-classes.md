@@ -86,6 +86,17 @@ def validate_list(cls, items: Sequence[Any]) -> list[Self]
 
 **保留字段名**：`oplock_version` 为 `OptimisticLockMixin` 保留，任何 `SQLModelBase` 子类在自己的类体里声明它都会在类创建时抛 `TypeError`。
 
+**联合上的约束**：Pydantic 认识的值约束（`ge` / `le` / `multiple_of` / `max_length` / `pattern` 等）必须挂在它约束的那个成员上，不能挂在联合上。挂在联合上时，Pydantic 分不清它约束的是哪个成员：只能对校验后的值做通用检查，JSON Schema 里也没有标准形式的这条约束（`Annotated[bool | int, Field(ge=10)]` 会拒绝所有 `bool`，并在 `anyOf` 旁边写一个非标准的 `"ge"` 键）。这样声明的字段在类创建时抛 `TypeError`；含未解析前向引用的类在 `model_rebuild()` 时抛：
+
+| 注解 | 结果 |
+|---|---|
+| `Annotated[bool \| int, Field(ge=1)]`、`x: int \| float = Field(ge=0)` | `TypeError` |
+| `Annotated[Unset \| int, Field(ge=1)]`、`Annotated[Unset \| int \| None, Field(ge=1)]` | `TypeError`，改写成 `Unset \| Annotated[int, Field(ge=1)]`（与 `partial=True` 生成的形态相同） |
+| `Annotated[int \| None, Field(ge=1)]` | 允许：Pydantic 把约束放到 `int` 上检查 |
+| `Annotated[int \| str, Field(union_mode='left_to_right')]` | 允许：`union_mode` 本来就是给联合用的 |
+
+嵌套位置同样检查（`list[Annotated[bool | int, Field(ge=1)]]`）。检查不看校验器：即使前面有校验器把联合变成了单一类型，后面的约束照样拒绝——这时请直接声明那个类型，不要声明联合。
+
 **继承场景**：
 
 - `class XxxBase(SQLModelBase)` — 纯数据模型（不建表），用于 API 输入/输出

@@ -7,6 +7,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > there is no stability or backward-compatibility guarantee between versions, and
 > you use it at your own risk. Pin the exact version you depend on.
 
+## [Unreleased]
+
+### Changed
+
+- **Behavior change.** A value constraint Pydantic knows (`ge` / `le` / `gt` / `lt` /
+  `multiple_of` / `min_length` / `max_length` / `pattern` / ...) attached to a union instead
+  of to one of its members now raises `TypeError` at class creation, or at `model_rebuild()`
+  for a class whose forward references were not yet defined. On such a union Pydantic cannot
+  tell which member the constraint is meant for: it checks the validated value generically,
+  and the JSON schema does not carry the constraint in a standard form.
+  `Annotated[bool | int, Field(ge=10)]` rejected every `bool` and put a non-standard `"ge"`
+  key next to `anyOf`; `Annotated[str | list[str], Field(max_length=3)]` also limited the
+  list while the schema's `maxLength` only constrains strings;
+  `Annotated[str | int, Field(pattern=...)]` raised a bare `TypeError` instead of a
+  validation error for an `int` (a 500 behind FastAPI). Rejected:
+  - a union with two or more members other than `None` and `Unset`
+    (`Annotated[bool | int, Field(ge=1)]`, `x: int | float = Field(ge=0)`), also when a
+    validator in front of the constraint turns the union into one type -- declare that type
+    instead of the union;
+  - a union containing `Unset` (`Annotated[Unset | int, Field(ge=1)]`). On Pydantic 2.12 its
+    JSON schema carried `"ge"` instead of `"minimum"`; from 2.13 on Pydantic moves the
+    constraint onto the member. Write `Unset | Annotated[int, Field(ge=1)]`, the shape
+    `partial=True` already generates.
+
+  `T | None` with the constraint outside (`Annotated[int | None, Field(ge=1)]`) and
+  `union_mode` stay allowed. Nested positions are checked too
+  (`list[Annotated[bool | int, Field(ge=1)]]`). See "Constraints on a union" in the
+  `SQLModelBase` reference.
+
 ## [0.5.5]
 
 ### Added

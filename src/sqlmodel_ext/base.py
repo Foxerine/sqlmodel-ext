@@ -9,6 +9,7 @@ Provides a smart metaclass that handles:
 - Annotated sa_type extraction and injection
 - ``partial=True`` PATCH DTOs with tri-state (``Unset | T``) fields
 - Opt-in ``omitted_sentinel`` wire value for callers that cannot omit keys
+- Rejection of value constraints attached to a union instead of to one of its members
 - Python 3.14 (PEP 649) compatibility
 """
 import ast
@@ -18,6 +19,7 @@ import logging
 import re
 import sys
 import inspect
+import types
 import typing
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -25,6 +27,10 @@ from typing import Any, Self, get_args, get_origin
 
 from pydantic import AliasChoices, BaseModel, model_validator
 from pydantic import Field as PydanticField
+from pydantic._internal._known_annotated_metadata import (  # Internal API: Pydantic's own reading of constraint metadata; same signatures 2.12 - 2.14
+    collect_known_metadata,
+    expand_grouped_metadata,
+)
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema as pydantic_core_schema
@@ -448,6 +454,73 @@ def _annotation_contains_orjson_checked_type(annotation: Any) -> bool:
     if any(annotation is checked for checked in _orjson_checked_types):
         return True
     return any(_annotation_contains_orjson_checked_type(arg) for arg in get_args(annotation))
+
+
+_UNION_CONSTRAINTS: typing.Final = frozenset({'union_mode'})
+"""The constraints Pydantic defines for a union itself; every other known constraint on a union is rejected."""
+
+
+def _union_level_constraints(annotation: Any, metadata: Sequence[Any] = ()) -> list[tuple[Any, list[str]]]:
+    """
+    Every place in the annotation tree where a value constraint is attached to a union instead of to one of its members.
+
+    Pydantic applies a constraint it knows (``ge`` / ``max_length`` /
+    ``pattern`` / ...) to the schema it is attached to. On ``T | None`` it moves
+    the constraint onto ``T``. On any other union it cannot tell which member
+    is meant: it runs a generic check on the validated value, and the JSON
+    schema does not carry the constraint in a standard form. Measured with
+    Pydantic 2.12 - 2.14:
+
+    - ``Annotated[bool | int, Field(ge=10)]`` rejects every ``bool``; the
+      schema is ``anyOf[boolean, integer]`` plus a non-standard ``"ge"`` key;
+    - ``Annotated[str | list[str], Field(max_length=3)]`` also limits the
+      list, while the schema's ``maxLength`` only constrains strings;
+    - ``Annotated[str | int, Field(pattern=...)]`` raises a bare ``TypeError``
+      (not a ``ValidationError``) for an ``int``, and the schema drops the pattern.
+
+    Reported:
+
+    - a union with two or more members other than ``None`` and ``Unset``;
+    - a union containing ``Unset`` (``Annotated[Unset | int, Field(ge=1)]``).
+      Pydantic 2.12 treats it like the case above; from 2.13 on it moves the
+      constraint onto the member. Rejecting it keeps one spelling,
+      ``Unset | Annotated[int, Field(ge=1)]``, which ``partial=True``
+      generates as well and which behaves the same on every supported version.
+
+    Not reported: ``T | None`` (the constraints are checked on ``T`` instead)
+    and ``union_mode``, the one constraint meant for a union. Validators are
+    not constraints and are not reported themselves; a constraint behind a
+    validator that turns the union into one type is still reported, because
+    the declaration no longer says what the constraint applies to -- the fix
+    is to declare that one type.
+
+    :param annotation: a field's ``FieldInfo.annotation``, or any part of an annotation
+    :param metadata: the metadata Pydantic applies to ``annotation`` (a field's ``FieldInfo.metadata``)
+    :returns: ``(union, constraint names)`` for each offending place, outermost first
+    """
+    if isinstance(annotation, typing.TypeAliasType):
+        return _union_level_constraints(annotation.__value__, metadata)
+    origin = get_origin(annotation)
+    if origin is typing.Annotated:
+        inner, *inner_metadata = get_args(annotation)
+        return _union_level_constraints(inner, [*inner_metadata, *metadata])
+    args = get_args(annotation)
+    found: list[tuple[Any, list[str]]] = []
+    if origin is types.UnionType or origin is TYPING_UNION:
+        known, _ = collect_known_metadata(expand_grouped_metadata(metadata))
+        names = sorted(name for name in known if name not in _UNION_CONSTRAINTS)
+        members = [arg for arg in args if arg is not type(None) and arg is not Unset]
+        has_unset = any(arg is Unset for arg in args)
+        if names and len(members) == 1 and not has_unset:
+            # ``T | None``: Pydantic applies the constraints to ``T``, which may itself be a union.
+            return _union_level_constraints(members[0], metadata)
+        if names:
+            found.append((annotation, names))
+    elif origin is typing.Literal:
+        return found
+    for arg in args:
+        found.extend(_union_level_constraints(arg))
+    return found
 
 
 optional_dto_registry: list[type] = []
@@ -2033,6 +2106,34 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
             name for name, field_info in cls.model_fields.items()
             if _annotation_contains_orjson_checked_type(field_info.annotation)
         )
+
+    @classmethod
+    @typing.override
+    def __pydantic_on_complete__(cls) -> None:
+        """
+        Reject a value constraint attached to a union instead of to one of its members (see ``_union_level_constraints``).
+
+        Pydantic calls this once every field is resolved -- at class creation,
+        or at ``model_rebuild()`` for a class whose forward references were not
+        yet defined -- so the check sees resolved annotations. ``__pydantic_init_subclass__``
+        runs at class creation even when references are still unresolved, and
+        would miss those fields.
+
+        :raises TypeError: if a field attaches a constraint to a union
+        """
+        super().__pydantic_on_complete__()
+        for name, field_info in cls.model_fields.items():
+            offending = _union_level_constraints(field_info.annotation, field_info.metadata)
+            if offending:
+                union, constraints = offending[0]
+                raise TypeError(
+                    f"{cls.__name__}.{name} attaches the constraint(s) {', '.join(constraints)} to the "
+                    + f"union {union!r}. Pydantic cannot tell which member is meant: it checks the "
+                    + "validated value generically, and the JSON schema does not carry the constraint "
+                    + "in a standard form. Attach each constraint to the member it constrains, e.g. "
+                    + "`Unset | Annotated[int, Field(ge=1)]` or `bool | Annotated[int, Field(ge=1)]`; "
+                    + "if a validator turns the union into one type, declare that type instead of the union."
+                )
 
     @typing.override
     def model_post_init(self, context: Any, /) -> None:
