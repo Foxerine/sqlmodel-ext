@@ -8,16 +8,22 @@ Covers P1-P10 of ``SQLModelBase.__pydantic_on_complete__`` and
 import sys
 import types
 import typing
-from typing import Annotated, Literal, TypeVar, Union
+from collections.abc import Iterator
+from decimal import Decimal
+from typing import Annotated, Any, Literal, TypeVar, Union
 
 import annotated_types as at
 import pytest
 from pydantic import (
     AfterValidator,
+    AllowInfNan,
     BeforeValidator,
+    Discriminator,
     PlainSerializer,
     PlainValidator,
+    SerializeAsAny,
     StringConstraints,
+    Tag,
     ValidationError,
     WithJsonSchema,
     WrapSerializer,
@@ -68,6 +74,8 @@ type _NullableIntAlias = int | None
 type _ConstrainedNullableAlias = Annotated[int | None, Field(ge=1)]
 type _MutualA = _MutualB | int
 type _MutualB = _MutualA | str
+type _SingleIntAlias = int
+type _PairUnionAlias[T, U] = Annotated[T | U, Field(ge=1)]
 
 
 class _Cat(SQLModelBase):
@@ -803,3 +811,121 @@ def test_b3_generic_alias_and_typevar_wrapping_unset_in_union_rejected() -> None
         with pytest.raises(TypeError):
             class _BadTypeVarDefaultUnsetNullable(SQLModelBase):
                 x: Annotated[TDefaultUnset | None, Field(ge=1)] = Unset
+
+
+# ==================== Final-review 2: supplemental coverage & B1/B2/B3 repros ====================
+
+
+def test_final2_supplemental_edge_coverage() -> None:
+    """Supplemental P1-P10 coverage: AllowInfNan/Decimal on Unset, Unset|None, non-union alias, nested validator, table non-constraint union."""
+    with pytest.raises(TypeError):
+        class _BadAllowInfNanMulti(SQLModelBase):
+            x: Annotated[float | str, AllowInfNan(False)]
+
+    with pytest.raises(TypeError):
+        class _BadDecimalUnset(SQLModelBase):
+            x: Annotated[Unset | Decimal, Field(max_digits=5, decimal_places=2)] = Unset
+
+    with pytest.raises(TypeError):
+        class _BadUnsetOnlyNullable(SQLModelBase):
+            x: Annotated[Unset | None, Field(ge=1)] = Unset
+
+    class _GoodSingleAlias(SQLModelBase):
+        x: Annotated[_SingleIntAlias, Field(ge=1)]
+        y: _PairUnionAlias[int, None] = None
+        z: Annotated[str | None, BeforeValidator(lambda v: v)] = Field(default=None, min_length=1)
+        xs: list[Annotated[str | None, Field(min_length=1), BeforeValidator(lambda v: v)]] = []
+
+    m = _GoodSingleAlias(x=2, y=None, z=None, xs=[None, 'ok'])
+    assert m.x == 2
+    assert m.y is None
+    assert m.z is None
+    assert m.xs == [None, 'ok']
+
+    with pytest.raises(TypeError):
+        class _BadPairUnionStr(SQLModelBase):
+            x: _PairUnionAlias[int, str]
+
+    with pytest.raises(TypeError):
+        class _BadPairUnionUnset(SQLModelBase):
+            x: _PairUnionAlias[int, Unset] = Unset
+
+    with pytest.raises(TypeError):
+        class _BadNestedAfterValidator(SQLModelBase):
+            xs: list[Annotated[str | None, BeforeValidator(lambda v: v), Field(min_length=1)]]
+
+    TVBoundValidator = TypeVar('TVBoundValidator', bound=Annotated[int | None, BeforeValidator(lambda v: v)])
+    with pytest.raises(TypeError):
+        class _BadTypeVarBoundValidator(SQLModelBase):
+            x: Annotated[TVBoundValidator, Field(ge=1)] = None
+
+    class _PartialRichNullableBase(SQLModelBase):
+        a: _NullableIntAlias = None
+        b: _ConstrainedNullableAlias = None
+        c: Annotated[str | None, Field(min_length=1), BeforeValidator(lambda v: None if v == '' else v)] = None
+        d: Annotated[int | None, PlainSerializer(lambda v: v), Field(ge=1)] = None
+
+    class _PartialRichNullablePatch(_PartialRichNullableBase, partial=True):
+        pass
+
+    patched = _PartialRichNullablePatch(a=None, b=2, c='', d=None)
+    assert patched.a is None
+    assert patched.b == 2
+    assert patched.c is None
+    assert patched.d is None
+
+    tbl_cls: type[SQLModelBase] | None = None
+    try:
+        class _GoodTableAnnotatedUnionSaType(SQLModelBase, UUIDTableBaseMixin, table=True):
+            __tablename__ = 'uc_f2_table_ann_union_satype'
+            x: Annotated[bool | int, Field(sa_type=JSON)]
+
+        tbl_cls = _GoodTableAnnotatedUnionSaType
+        assert tbl_cls.model_validate({'x': True}).x is True
+        assert tbl_cls.model_validate({'x': 7}).x == 7
+    finally:
+        if tbl_cls is not None and hasattr(tbl_cls, '__table__'):
+            SQLModel.metadata.remove(tbl_cls.__table__)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_final2_b1_nullable_preserving_tag_and_serialize_as_any_allowed() -> None:
+    """B1: Tag and SerializeAsAny preserve nullable schemas in Pydantic and must not trigger false positives."""
+    class _Item(SQLModelBase):
+        v: int = 1
+
+    class _GoodTagAndSerializeAsAny(SQLModelBase):
+        tagged: Annotated[
+            Annotated[int | None, Tag('int'), Field(ge=1)]
+            | Annotated[str, Tag('str')],
+            Discriminator(lambda v: 'str' if isinstance(v, str) else 'int'),
+        ] = None
+        items: Annotated[SerializeAsAny[list[_Item] | None], Field(max_length=3)] = None
+
+    m0 = _GoodTagAndSerializeAsAny(tagged=None, items=None)
+    assert m0.tagged is None
+    assert m0.items is None
+    assert _GoodTagAndSerializeAsAny(tagged=5, items=[_Item()]).tagged == 5
+    with pytest.raises(ValidationError):
+        _GoodTagAndSerializeAsAny(tagged=0)
+
+
+def test_final2_b2_grouped_metadata_with_validator_on_nullable_rejected() -> None:
+    """B2: GroupedMetadata yielding a validator before a constraint on T | None breaks nullable pushdown and must be rejected."""
+    class _CleanAndGe(at.GroupedMetadata):
+        @typing.override
+        def __iter__(self) -> Iterator[Any]:
+            yield BeforeValidator(lambda v: v)
+            yield at.Ge(1)
+
+    class _CleanOnly(at.GroupedMetadata):
+        @typing.override
+        def __iter__(self) -> Iterator[Any]:
+            yield BeforeValidator(lambda v: v)
+
+    with pytest.raises(TypeError):
+        class _BadGroupedCombined(SQLModelBase):
+            x: Annotated[int | None, _CleanAndGe()] = None
+
+    with pytest.raises(TypeError):
+        class _BadGroupedFollowedByField(SQLModelBase):
+            x: Annotated[int | None, _CleanOnly(), Field(ge=1)] = None
