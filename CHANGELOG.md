@@ -13,8 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Behavior change.** A value constraint Pydantic knows (`ge` / `le` / `gt` / `lt` /
   `multiple_of` / `min_length` / `max_length` / `pattern` / ...) attached to a union instead
-  of to one of its members now raises `TypeError` at class creation, or at `model_rebuild()`
-  for a class whose forward references were not yet defined. On such a union Pydantic cannot
+  of to one of its members now raises `TypeError` at class creation (at `model_rebuild()`
+  for a class whose forward references were not yet defined, at first use for a
+  `defer_build=True` model). On such a union Pydantic cannot
   tell which member the constraint is meant for: it checks the validated value generically,
   and the JSON schema does not carry the constraint in a standard form.
   `Annotated[bool | int, Field(ge=10)]` rejected every `bool` and put a non-standard `"ge"`

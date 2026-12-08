@@ -87,7 +87,7 @@ Since 0.5.0, using `all_fields_optional` raises `TypeError` at class creation. U
 
 **Reserved field name**: `oplock_version` is reserved for `OptimisticLockMixin`; any `SQLModelBase` subclass declaring it in its own class body raises `TypeError` at class creation.
 
-**Constraints on a union**: a value constraint Pydantic knows (`ge` / `le` / `multiple_of` / `max_length` / `pattern` / ...) must be attached to the member it constrains, not to a union. Pydantic cannot tell which member such a constraint is meant for: it checks the validated value generically, and the JSON schema does not carry the constraint in a standard form (`Annotated[bool | int, Field(ge=10)]` rejects every `bool` and puts a non-standard `"ge"` key next to `anyOf`). A field that does so raises `TypeError` at class creation, or at `model_rebuild()` when a forward reference was still unresolved:
+**Constraints on a union**: a value constraint Pydantic knows (`ge` / `le` / `multiple_of` / `max_length` / `pattern` / ...) must be attached to the member it constrains, not to a union. Pydantic cannot tell which member such a constraint is meant for: it checks the validated value generically, and the JSON schema does not carry the constraint in a standard form (`Annotated[bool | int, Field(ge=10)]` rejects every `bool` and puts a non-standard `"ge"` key next to `anyOf`). A field that does so raises `TypeError` at class creation — at `model_rebuild()` when a forward reference was still unresolved, and at first use for a `defer_build=True` model (where Pydantic defers its own schema errors too):
 
 | Annotation | Result |
 |---|---|

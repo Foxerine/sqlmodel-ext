@@ -2113,11 +2113,12 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
         """
         Reject a value constraint attached to a union instead of to one of its members (see ``_union_level_constraints``).
 
-        Pydantic calls this once every field is resolved -- at class creation,
-        or at ``model_rebuild()`` for a class whose forward references were not
-        yet defined -- so the check sees resolved annotations. ``__pydantic_init_subclass__``
-        runs at class creation even when references are still unresolved, and
-        would miss those fields.
+        Pydantic calls this once every field is resolved -- at class creation;
+        at ``model_rebuild()`` for a class whose forward references were not
+        yet defined; at first use for a ``defer_build=True`` model, where
+        Pydantic defers its own schema errors too -- so the check sees resolved
+        annotations. ``__pydantic_init_subclass__`` runs at class creation even
+        when references are still unresolved, and would miss those fields.
 
         :raises TypeError: if a field attaches a constraint to a union
         """

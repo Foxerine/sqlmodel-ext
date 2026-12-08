@@ -86,7 +86,7 @@ def validate_list(cls, items: Sequence[Any]) -> list[Self]
 
 **保留字段名**：`oplock_version` 为 `OptimisticLockMixin` 保留，任何 `SQLModelBase` 子类在自己的类体里声明它都会在类创建时抛 `TypeError`。
 
-**联合上的约束**：Pydantic 认识的值约束（`ge` / `le` / `multiple_of` / `max_length` / `pattern` 等）必须挂在它约束的那个成员上，不能挂在联合上。挂在联合上时，Pydantic 分不清它约束的是哪个成员：只能对校验后的值做通用检查，JSON Schema 里也没有标准形式的这条约束（`Annotated[bool | int, Field(ge=10)]` 会拒绝所有 `bool`，并在 `anyOf` 旁边写一个非标准的 `"ge"` 键）。这样声明的字段在类创建时抛 `TypeError`；含未解析前向引用的类在 `model_rebuild()` 时抛：
+**联合上的约束**：Pydantic 认识的值约束（`ge` / `le` / `multiple_of` / `max_length` / `pattern` 等）必须挂在它约束的那个成员上，不能挂在联合上。挂在联合上时，Pydantic 分不清它约束的是哪个成员：只能对校验后的值做通用检查，JSON Schema 里也没有标准形式的这条约束（`Annotated[bool | int, Field(ge=10)]` 会拒绝所有 `bool`，并在 `anyOf` 旁边写一个非标准的 `"ge"` 键）。这样声明的字段在类创建时抛 `TypeError`；含未解析前向引用的类在 `model_rebuild()` 时抛，`defer_build=True` 的模型在第一次使用时抛（Pydantic 自己的 schema 错误同样推迟到那时）：
 
 | 注解 | 结果 |
 |---|---|
