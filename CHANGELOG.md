@@ -33,9 +33,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `partial=True` already generates.
 
   `T | None` with the constraint outside (`Annotated[int | None, Field(ge=1)]`) and
-  `union_mode` stay allowed. Nested positions are checked too
+  `union_mode` stay allowed. Nested positions, PEP 695 type aliases (generic ones with their
+  arguments substituted) and unsubstituted type variables are checked too
   (`list[Annotated[bool | int, Field(ge=1)]]`). See "Constraints on a union" in the
   `SQLModelBase` reference.
+
+### Fixed
+
+- **Behavior change.** A table class no longer moves the `Field(...)` of one union member to
+  the whole field unless the union is `X | None`. With two or more members other than `None`,
+  the member's constraints ended up on the whole union, so the table class validated
+  differently from the same declaration on a non-table class:
+  `x: bool | Annotated[int, Field(ge=10)] = Field(sa_type=JSON)` rejected every `bool`,
+  `x: Str64 | int = Field(sa_type=JSON)` raised a bare `TypeError` for an `int`, and with two
+  `Annotated` members (`Annotated[int, Field(ge=10)] | Annotated[str, Field(max_length=3)]`)
+  the field type was rewritten to the first member alone (`int`). Such a field now keeps its
+  declaration, as on a non-table class. Its column type comes from a field-level
+  `Field(sa_type=...)`, as with plain SQLModel: a declaration that relied on one member's
+  `sa_type` (`x: Annotated[int, Field(sa_type=BigInteger)] | str` with no field-level column
+  type) now fails at class creation with SQLModel's own "Cannot have a (non-optional) union
+  as a SQLAlchemy field" -- the error `x: Str64 | int` already raised.
 
 ## [0.5.5]
 

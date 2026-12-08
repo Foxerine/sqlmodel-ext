@@ -93,7 +93,7 @@ def validate_list(cls, items: Sequence[Any]) -> list[Self]
 | `Annotated[bool \| int, Field(ge=1)]`、`x: int \| float = Field(ge=0)` | `TypeError` |
 | `Annotated[Unset \| int, Field(ge=1)]`、`Annotated[Unset \| int \| None, Field(ge=1)]` | `TypeError`，改写成 `Unset \| Annotated[int, Field(ge=1)]`（与 `partial=True` 生成的形态相同） |
 | `Annotated[int \| None, Field(ge=1)]` | 允许：Pydantic 把约束放到 `int` 上检查 |
-| `Annotated[int \| str, Field(union_mode='left_to_right')]` | 允许：`union_mode` 本来就是给联合用的 |
+| `Annotated[int \| str, pydantic.Field(union_mode='left_to_right')]` | 允许：`union_mode` 本来就是给联合用的（`sqlmodel.Field` 不接受这个参数） |
 
 嵌套位置同样检查（`list[Annotated[bool | int, Field(ge=1)]]`）。检查不看校验器：即使前面有校验器把联合变成了单一类型，后面的约束照样拒绝——这时请直接声明那个类型，不要声明联合。
 

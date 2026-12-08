@@ -15,7 +15,9 @@ Provides a smart metaclass that handles:
 import ast
 import copy
 import dataclasses
+import functools
 import logging
+import operator
 import re
 import sys
 import inspect
@@ -27,6 +29,7 @@ from typing import Any, Self, get_args, get_origin
 
 from pydantic import AliasChoices, BaseModel, model_validator
 from pydantic import Field as PydanticField
+from pydantic._internal._generics import replace_types  # Internal API: Pydantic's own type-parameter substitution; same signature 2.12 - 2.14
 from pydantic._internal._known_annotated_metadata import (  # Internal API: Pydantic's own reading of constraint metadata; same signatures 2.12 - 2.14
     collect_known_metadata,
     expand_grouped_metadata,
@@ -460,7 +463,31 @@ _UNION_CONSTRAINTS: typing.Final = frozenset({'union_mode'})
 """The constraints Pydantic defines for a union itself; every other known constraint on a union is rejected."""
 
 
-def _union_level_constraints(annotation: Any, metadata: Sequence[Any] = ()) -> list[tuple[Any, list[str]]]:
+def _bare_member(member: Any) -> Any:
+    """
+    A union member without its ``Annotated`` and non-generic type alias wrappers.
+
+    Used only to recognize ``None`` / ``Unset`` members spelled through a
+    wrapper (``Annotated[Unset, ...]``, ``type Maybe = Unset``); the member
+    itself, with its metadata, is what gets checked.
+    """
+    seen: set[int] = set()  # ``type A = A`` would otherwise loop forever
+    while id(member) not in seen:
+        seen.add(id(member))
+        if get_origin(member) is typing.Annotated:
+            member = get_args(member)[0]
+        elif isinstance(member, typing.TypeAliasType):
+            member = member.__value__
+        else:
+            break
+    return member
+
+
+def _union_level_constraints(
+        annotation: Any,
+        metadata: Sequence[Any] = (),
+        expanding: tuple[typing.TypeAliasType, ...] = (),
+) -> list[tuple[Any, list[str]]]:
     """
     Every place in the annotation tree where a value constraint is attached to a union instead of to one of its members.
 
@@ -494,32 +521,67 @@ def _union_level_constraints(annotation: Any, metadata: Sequence[Any] = ()) -> l
     the declaration no longer says what the constraint applies to -- the fix
     is to declare that one type.
 
+    Looked through the way Pydantic resolves them: ``Annotated`` (its metadata
+    applies before the outer metadata), PEP 695 type aliases (a generic one
+    with its type arguments substituted; a recursive one is not expanded
+    again on the same path), unions, container arguments, and an
+    unsubstituted type variable (as the union of its constraints, else as its
+    bound; a PEP 696 default, which Pydantic would use first, is only looked
+    at on Python 3.13+).
+
     :param annotation: a field's ``FieldInfo.annotation``, or any part of an annotation
     :param metadata: the metadata Pydantic applies to ``annotation`` (a field's ``FieldInfo.metadata``)
+    :param expanding: the type aliases being expanded on the current path
     :returns: ``(union, constraint names)`` for each offending place, outermost first
     """
-    if isinstance(annotation, typing.TypeAliasType):
-        return _union_level_constraints(annotation.__value__, metadata)
     origin = get_origin(annotation)
+    alias = annotation if isinstance(annotation, typing.TypeAliasType) else origin
+    if isinstance(alias, typing.TypeAliasType):
+        if alias in expanding:
+            return []
+        value = alias.__value__
+        if alias is not annotation:
+            # ``Alias[int]``: Pydantic substitutes the alias's type parameters
+            # before validating. Only type variables are substituted; with a
+            # ``ParamSpec`` / ``TypeVarTuple`` parameter the value is checked as written.
+            type_map = {
+                param: arg for param, arg in zip(alias.__type_params__, get_args(annotation))
+                if isinstance(param, typing.TypeVar)
+            }
+            if len(type_map) == len(alias.__type_params__):
+                value = replace_types(value, type_map)
+        return _union_level_constraints(value, metadata, (*expanding, alias))
+    if isinstance(annotation, typing.TypeVar):
+        if sys.version_info >= (3, 13) and annotation.has_default():
+            # Statically unreachable at the checker's pythonVersion 3.12 (lowest supported); runs on 3.13+.
+            return _union_level_constraints(annotation.__default__, metadata, expanding)  # pyright: ignore[reportUnreachable]
+        if annotation.__constraints__:
+            return _union_level_constraints(
+                functools.reduce(operator.or_, annotation.__constraints__), metadata, expanding,
+            )
+        if annotation.__bound__ is not None:
+            return _union_level_constraints(annotation.__bound__, metadata, expanding)
+        return []
     if origin is typing.Annotated:
         inner, *inner_metadata = get_args(annotation)
-        return _union_level_constraints(inner, [*inner_metadata, *metadata])
+        return _union_level_constraints(inner, [*inner_metadata, *metadata], expanding)
     args = get_args(annotation)
     found: list[tuple[Any, list[str]]] = []
     if origin is types.UnionType or origin is TYPING_UNION:
         known, _ = collect_known_metadata(expand_grouped_metadata(metadata))
         names = sorted(name for name in known if name not in _UNION_CONSTRAINTS)
-        members = [arg for arg in args if arg is not type(None) and arg is not Unset]
-        has_unset = any(arg is Unset for arg in args)
+        bare_members = [_bare_member(arg) for arg in args]
+        members = [arg for arg, bare in zip(args, bare_members) if bare is not type(None) and bare is not Unset]
+        has_unset = any(bare is Unset for bare in bare_members)
         if names and len(members) == 1 and not has_unset:
             # ``T | None``: Pydantic applies the constraints to ``T``, which may itself be a union.
-            return _union_level_constraints(members[0], metadata)
+            return _union_level_constraints(members[0], metadata, expanding)
         if names:
             found.append((annotation, names))
     elif origin is typing.Literal:
         return found
     for arg in args:
-        found.extend(_union_level_constraints(arg))
+        found.extend(_union_level_constraints(arg, (), expanding))
     return found
 
 
@@ -894,13 +956,17 @@ def _recover_annotated_sqlmodel_fields(
         )
         if is_union:
             union_args = list(get_args(field_type))
-            annotated_in_union = next(
-                (arg for arg in union_args if get_origin(arg) is typing.Annotated),
-                None,
-            )
-            if annotated_in_union is None:
+            non_none_args = [arg for arg in union_args if arg is not type(None)]
+            # Only ``X | None``: Pydantic applies field-level metadata to ``X``,
+            # so hoisting the member's ``Field`` keeps its meaning. On any other
+            # union the hoisted constraints would apply to the whole union
+            # (``bool | Annotated[int, Field(ge=10)]`` would reject every bool)
+            # and a second ``Annotated`` member would be overwritten; such a
+            # field keeps its declaration, and its column type comes from a
+            # field-level ``Field(sa_type=...)`` as with plain SQLModel.
+            if len(non_none_args) != 1 or get_origin(non_none_args[0]) is not typing.Annotated:
                 continue
-            annotated_type = annotated_in_union
+            annotated_type = non_none_args[0]
 
         if get_origin(annotated_type) is not typing.Annotated:
             continue

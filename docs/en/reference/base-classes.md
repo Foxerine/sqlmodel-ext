@@ -94,7 +94,7 @@ Since 0.5.0, using `all_fields_optional` raises `TypeError` at class creation. U
 | `Annotated[bool \| int, Field(ge=1)]`, `x: int \| float = Field(ge=0)` | `TypeError` |
 | `Annotated[Unset \| int, Field(ge=1)]`, `Annotated[Unset \| int \| None, Field(ge=1)]` | `TypeError` — write `Unset \| Annotated[int, Field(ge=1)]` (the shape `partial=True` generates) |
 | `Annotated[int \| None, Field(ge=1)]` | allowed: Pydantic checks the constraint on `int` |
-| `Annotated[int \| str, Field(union_mode='left_to_right')]` | allowed: `union_mode` is meant for a union |
+| `Annotated[int \| str, pydantic.Field(union_mode='left_to_right')]` | allowed: `union_mode` is meant for a union (`sqlmodel.Field` does not accept it) |
 
 Nested positions are checked too (`list[Annotated[bool | int, Field(ge=1)]]`). The check does not look at validators: a constraint behind a validator that turns the union into one type is still rejected — declare that type instead of the union.
 
