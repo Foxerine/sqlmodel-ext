@@ -15,11 +15,18 @@ import pytest
 from pydantic import (
     AfterValidator,
     BeforeValidator,
-    Field as PydanticField,
+    PlainSerializer,
+    PlainValidator,
     StringConstraints,
     ValidationError,
+    WithJsonSchema,
+    WrapSerializer,
+    WrapValidator,
+    create_model,
 )
-from sqlalchemy import BigInteger, JSON
+from pydantic import Field as PydanticField
+from pydantic.json_schema import SkipJsonSchema
+from sqlalchemy import JSON, BigInteger, Column
 from sqlmodel import Field, SQLModel
 
 from sqlmodel_ext import (
@@ -30,11 +37,12 @@ from sqlmodel_ext import (
     NonNegativeInt,
     NonNegativeWriteDecimal38_18,
     PolymorphicBaseMixin,
+    PositiveBigInt,
     SQLModelBase,
     SQLModelExtConfig,
     Str64,
-    UUIDTableBaseMixin,
     Unset,
+    UUIDTableBaseMixin,
     create_subclass_id_mixin,
     query_dependency,
 )
@@ -54,6 +62,12 @@ type _NoneTypeAlias = types.NoneType
 type _NullableAlias[T] = T | None
 type _OmissibleAlias[T] = Unset | T
 type _ListWrapAlias[T] = list[T]
+type _IdAlias[T] = T
+type _OnlyUnsetAlias[T] = Unset
+type _NullableIntAlias = int | None
+type _ConstrainedNullableAlias = Annotated[int | None, Field(ge=1)]
+type _MutualA = _MutualB | int
+type _MutualB = _MutualA | str
 
 
 class _Cat(SQLModelBase):
@@ -584,3 +598,208 @@ def test_generic_type_alias_with_pep696_default_param() -> None:
         x: Pair[int]
 
     assert _GoodPairDefault(x=10).x == 10
+
+
+# ==================== Final-review supplemental tests ====================
+
+
+def test_mutual_recursive_aliases_and_create_model_and_partial_union_bases() -> None:
+    """P5/P8: mutual recursion terminates, create_model runs the hook, and tricky partial bases stay green."""
+    class _MutualOk(SQLModelBase):
+        x: _MutualA
+
+    assert _MutualOk(x=1).x == 1
+    assert _MutualOk(x='a').x == 'a'
+
+    with pytest.raises(TypeError):
+        class _MutualBad(SQLModelBase):
+            x: Annotated[_MutualA, Field(ge=1)]
+
+    with pytest.raises(TypeError):
+        create_model('_DynBadAnnotated', __base__=SQLModelBase, x=(Annotated[bool | int, Field(ge=1)], ...))
+
+    with pytest.raises(TypeError):
+        create_model('_DynBadRhs', __base__=SQLModelBase, x=(bool | int, Field(ge=1)))
+
+    class _TrickyPartialBase(SQLModelBase):
+        aliased_nullable: Annotated[int | None, Field(ge=1, alias='an')] = None
+        member_union: bool | Annotated[int, Field(ge=10)] = True
+        mode_union: Annotated[int | str, PydanticField(union_mode='left_to_right')] = 1
+        already_omissible: Unset | Annotated[int, Field(ge=1)] = Unset
+
+    class _TrickyPatch(_TrickyPartialBase, partial=True):
+        pass
+
+    p = _TrickyPatch(an=2, member_union=True, mode_union='s')
+    assert p.aliased_nullable == 2
+    assert p.member_union is True
+    assert p.mode_union == 's'
+    assert p.already_omissible is Unset
+
+
+def test_nullable_constraint_before_validator_and_inside_alias_and_serializers_allowed() -> None:
+    """P3 positive cases: constraint before validator, inside alias, serializers, and JSON-schema markers stay allowed."""
+    class _GoodNullableForms(SQLModelBase):
+        inside_alias: _ConstrainedNullableAlias = None
+        before_val: Annotated[str | None, Field(min_length=1), BeforeValidator(lambda v: None if v == '' else v)] = None
+        after_ser: Annotated[int | None, PlainSerializer(lambda v: v), Field(ge=1)] = None
+        wrap_ser: Annotated[int | None, WrapSerializer(lambda v, h: h(v)), Field(ge=1)] = None
+        with_js: Annotated[int | None, WithJsonSchema({'type': 'integer'}), Field(ge=1)] = None
+        skip_js: Annotated[int | None, SkipJsonSchema(), Field(ge=1)] = None
+
+    m = _GoodNullableForms(
+        inside_alias=None, before_val='', after_ser=None, wrap_ser=None, with_js=None, skip_js=None,
+    )
+    assert m.inside_alias is None
+    assert m.before_val is None
+    assert m.after_ser is None
+    assert m.wrap_ser is None
+    assert m.with_js is None
+    assert m.skip_js is None
+    assert _GoodNullableForms(inside_alias=2, before_val='ok', after_ser=2, wrap_ser=2, with_js=2, skip_js=2).inside_alias == 2
+
+
+def test_table_direct_unions_and_nullable_column_preservation() -> None:
+    """P9: direct table union declarations (sa_type / sa_column / nullable) work, X | None column attrs survive, member-only sa_column fails."""
+    parent_cls: type[SQLModelBase] | None = None
+    child_cls: type[SQLModelBase] | None = None
+    try:
+        class _UcP9Parent(SQLModelBase, UUIDTableBaseMixin, table=True):
+            __tablename__ = 'uc_p9_parent'
+            name: Str64
+
+        parent_cls = _UcP9Parent
+
+        class _UcP9Child(SQLModelBase, UUIDTableBaseMixin, table=True):
+            __tablename__ = 'uc_p9_child'
+            s_opt: Str64 | None = None
+            s_opt_idx: Str64 | None = Field(default=None, index=True, unique=True)
+            big_opt: PositiveBigInt | None = None
+            fk_opt: Annotated[str, Field(foreign_key='uc_p9_parent.id', max_length=36)] | None = None
+            direct_union: bool | Annotated[int, Field(ge=10)] = Field(sa_type=JSON)
+            direct_union_nullable: bool | Annotated[int, Field(ge=10)] | None = Field(default=None, sa_type=JSON)
+            direct_union_sacol: bool | Annotated[int, Field(ge=10)] = Field(sa_column=Column(JSON))
+
+        child_cls = _UcP9Child
+        tbl = child_cls.__table__  # pyright: ignore[reportAttributeAccessIssue]
+        assert tbl.c['s_opt'].type.length == 64
+        assert tbl.c['s_opt'].nullable is True
+        assert tbl.c['s_opt_idx'].index is True
+        assert tbl.c['s_opt_idx'].unique is True
+        assert isinstance(tbl.c['big_opt'].type, BigInteger)
+        assert [fk.target_fullname for fk in tbl.c['fk_opt'].foreign_keys] == ['uc_p9_parent.id']
+        assert isinstance(tbl.c['direct_union'].type, JSON)
+        assert tbl.c['direct_union_nullable'].nullable is True
+
+        ok = child_cls.model_validate({'direct_union': True, 'direct_union_nullable': None, 'direct_union_sacol': 15})
+        assert ok.direct_union is True
+        assert ok.direct_union_nullable is None
+        assert ok.direct_union_sacol == 15
+        with pytest.raises(ValidationError):
+            child_cls.model_validate({'direct_union': 5, 'direct_union_nullable': None, 'direct_union_sacol': 15})
+        with pytest.raises(ValidationError):
+            child_cls.model_validate({'direct_union': True, 'direct_union_nullable': 5, 'direct_union_sacol': 15})
+
+        with pytest.raises(ValueError, match='Cannot have a'):
+            class _UcP9MemberOnlySaCol(SQLModelBase, UUIDTableBaseMixin, table=True):
+                __tablename__ = 'uc_p9_member_only_sacol'
+                x: Annotated[int, Field(sa_column=Column(JSON))] | str
+    finally:
+        for cls in (child_cls, parent_cls):
+            if cls is not None and hasattr(cls, '__table__'):
+                SQLModel.metadata.remove(cls.__table__)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+# ==================== Final-review R1 fixes (B1 / B2 / B3) ====================
+
+
+def test_b1_outer_constraint_on_pep695_nullable_alias_rejected() -> None:
+    """B1: Pydantic does not push outer constraints through a PEP 695 TypeAliasType onto T | None (crashes on None with bare TypeError)."""
+    with pytest.raises(TypeError, match='not from outside a type alias'):
+        class _BadNullableAliasAnnotated(SQLModelBase):
+            x: Annotated[_NullableIntAlias, Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadNullableAliasRhs(SQLModelBase):
+            x: _NullableIntAlias = Field(default=None, ge=1)
+
+    with pytest.raises(TypeError):
+        class _BadGenericNullableAlias(SQLModelBase):
+            x: Annotated[_NullableAlias[int], Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadWrapNullableAlias(SQLModelBase):
+            x: Annotated[_IdAlias[int | None], Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadOuterOnConstrainedNullableAlias(SQLModelBase):
+            x: Annotated[_ConstrainedNullableAlias, Field(le=10)] = None
+
+    with pytest.raises(TypeError):
+        class _BadNullableAliasOrNone(SQLModelBase):
+            x: Annotated[_NullableIntAlias | None, Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadGenericConstrainedNullableAlias(SQLModelBase):
+            x: _GenericConstrainedAlias[_NullableIntAlias] = None
+
+
+def test_b2_constraint_after_validator_on_nullable_rejected() -> None:
+    """B2: a validator before a constraint on T | None blocks Pydantic's nullable pushdown (crashes on None with bare TypeError)."""
+    with pytest.raises(TypeError, match='not behind a validator'):
+        class _BadBeforeValNullable(SQLModelBase):
+            x: Annotated[str | None, BeforeValidator(lambda v: None if v == '' else v), Field(min_length=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadAfterValNullable(SQLModelBase):
+            x: Annotated[int | None, AfterValidator(lambda v: v), Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadWrapValNullable(SQLModelBase):
+            x: Annotated[int | None, WrapValidator(lambda v, h: h(v)), Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadPlainValNullable(SQLModelBase):
+            x: Annotated[int | None, PlainValidator(lambda v: v), Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadStackedAfterValNullable(SQLModelBase):
+            x: Annotated[Annotated[int | None, AfterValidator(lambda v: v)], Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadMixedBeforeAndAfterValNullable(SQLModelBase):
+            x: Annotated[int | None, Field(ge=1), AfterValidator(lambda v: v), Field(le=10)] = None
+
+    TNullableBound = TypeVar('TNullableBound', bound=int | None)
+
+    class _GoodNullableTypeVar(SQLModelBase):
+        x: Annotated[TNullableBound, Field(ge=1)] = None
+
+    assert _GoodNullableTypeVar(x=None).x is None
+    assert _GoodNullableTypeVar(x=2).x == 2
+
+    with pytest.raises(TypeError):
+        class _BadNullableTypeVarAfterVal(SQLModelBase):
+            x: Annotated[TNullableBound, AfterValidator(lambda v: v), Field(ge=1)] = None
+
+
+def test_b3_generic_alias_and_typevar_wrapping_unset_in_union_rejected() -> None:
+    """B3: parameterized generic TypeAliasType and TypeVar resolving to Unset in a union with None must be rejected."""
+    with pytest.raises(TypeError):
+        class _BadGenericIdUnsetNullable(SQLModelBase):
+            x: Annotated[_IdAlias[Unset] | None, Field(ge=1)] = Unset
+
+    with pytest.raises(TypeError):
+        class _BadGenericOnlyUnsetNullable(SQLModelBase):
+            x: Annotated[_OnlyUnsetAlias[int] | None, Field(ge=1)] = Unset
+
+    TBoundUnset = TypeVar('TBoundUnset', bound=Unset)
+    with pytest.raises(TypeError):
+        class _BadTypeVarBoundUnsetNullable(SQLModelBase):
+            x: Annotated[TBoundUnset | None, Field(ge=1)] = Unset
+
+    if sys.version_info >= (3, 13):
+        TDefaultUnset = TypeVar('TDefaultUnset', default=Unset)
+        with pytest.raises(TypeError):
+            class _BadTypeVarDefaultUnsetNullable(SQLModelBase):
+                x: Annotated[TDefaultUnset | None, Field(ge=1)] = Unset
