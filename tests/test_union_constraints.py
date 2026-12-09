@@ -88,6 +88,33 @@ class _Dog(SQLModelBase):
     bark: bool = True
 
 
+_ModuleMyStr = str
+_StrBoundTV = TypeVar('_StrBoundTV', bound='_ModuleMyStr')
+
+
+class _Pair4MutA(SQLModelBase):
+    b: '_Pair4MutB | None' = None
+
+
+_Pair4SelfTV = TypeVar('_Pair4SelfTV', bound='_Pair4SelfNode')
+
+
+class _Pair4RebuildA(SQLModelBase):
+    c: '_Pair4LocalC | None' = None
+
+
+class _Pair4RebuildB(SQLModelBase):
+    a: Annotated[list[_Pair4RebuildA] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None
+
+
+class _Pair4RebuildA2(SQLModelBase):
+    c: '_Pair4LocalC2 | None' = None
+
+
+class _Pair4RebuildB2(SQLModelBase):
+    a: Annotated[list[_Pair4RebuildA2] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None
+
+
 # ==================== P1: multi-member unions ====================
 
 
@@ -813,7 +840,7 @@ def test_b3_generic_alias_and_typevar_wrapping_unset_in_union_rejected() -> None
                 x: Annotated[TDefaultUnset | None, Field(ge=1)] = Unset
 
 
-# ==================== Final-review 2: supplemental coverage & B1/B2/B3 repros ====================
+# ==================== Final-review 2: supplemental coverage, B1/B2, NewType, context ====================
 
 
 def test_final2_supplemental_edge_coverage() -> None:
@@ -929,3 +956,143 @@ def test_final2_b2_grouped_metadata_with_validator_on_nullable_rejected() -> Non
     with pytest.raises(TypeError):
         class _BadGroupedFollowedByField(SQLModelBase):
             x: Annotated[int | None, _CleanOnly(), Field(ge=1)] = None
+
+    class _SerializerAndGe(at.GroupedMetadata):
+        @typing.override
+        def __iter__(self) -> Iterator[Any]:
+            yield PlainSerializer(str)
+            yield at.Ge(1)
+
+    class _GoodGroupedSerializer(SQLModelBase):
+        x: Annotated[int | None, _SerializerAndGe()] = None
+
+    assert _GoodGroupedSerializer(x=None).x is None
+    assert _GoodGroupedSerializer(x=3).x == 3
+    with pytest.raises(ValidationError):
+        _GoodGroupedSerializer(x=0)
+
+
+def test_newtype_wrappers_in_unions() -> None:
+    """NewType is validated inline by Pydantic: union / Unset / wrapped None / validator NewTypes are rejected; T | None allowed."""
+    # Construct runtime NewType over unions/Unset via Any so static type checkers do not reject the test fixture itself.
+    def _rt_newtype(name: str, supertype: Any) -> Any:
+        return typing.NewType(name, supertype)
+
+    union_nt: Any = _rt_newtype('_UnionNT', bool | int)
+    nullable_nt: Any = _rt_newtype('_NullableNT', int | None)
+    none_nt: Any = _rt_newtype('_NoneNT', None)
+    unset_nt: Any = _rt_newtype('_UnsetNT', Unset)
+    validator_nt: Any = _rt_newtype('_ValidatorNT', Annotated[int | None, BeforeValidator(lambda v: v)])
+
+    class _GoodNullableNT(SQLModelBase):
+        x: Annotated[nullable_nt, Field(ge=1)] = None
+
+    assert _GoodNullableNT(x=None).x is None
+    assert _GoodNullableNT(x=2).x == 2
+    with pytest.raises(ValidationError):
+        _GoodNullableNT(x=0)
+
+    with pytest.raises(TypeError):
+        class _BadUnionNT(SQLModelBase):
+            x: Annotated[union_nt, Field(ge=1)]
+
+    with pytest.raises(TypeError):
+        class _BadNoneNT(SQLModelBase):
+            x: Annotated[int | none_nt, Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadUnsetNT(SQLModelBase):
+            x: Annotated[int | unset_nt, Field(ge=1)] = Unset
+
+    with pytest.raises(TypeError):
+        class _BadUnsetNullableNT(SQLModelBase):
+            x: Annotated[unset_nt | None, Field(ge=1)] = Unset
+
+    with pytest.raises(TypeError):
+        class _BadValidatorNT(SQLModelBase):
+            x: Annotated[validator_nt, Field(ge=1)] = None
+
+
+def test_stays_nullable_uses_model_config_and_namespace() -> None:
+    """97d56f1: _stays_nullable uses the model's config (arbitrary_types_allowed, regex_engine) and namespace (string TypeVar bound)."""
+    class _CustomSeq:
+        def __init__(self, items: list[int]) -> None:
+            self.items = items
+
+        def __len__(self) -> int:
+            return len(self.items)
+
+    class _GoodArbitrary(SQLModelBase):
+        model_config = SQLModelExtConfig(arbitrary_types_allowed=True)
+        x: Annotated[_CustomSeq | None, PlainSerializer(lambda v: str(v)), Field(max_length=3)] = None
+
+    assert _GoodArbitrary(x=None).x is None
+    assert _GoodArbitrary(x=_CustomSeq([1, 2])).x is not None
+
+    with pytest.raises(TypeError):
+        class _BadArbitraryValidator(SQLModelBase):
+            model_config = SQLModelExtConfig(arbitrary_types_allowed=True)
+            x: Annotated[_CustomSeq | None, BeforeValidator(lambda v: v), Field(max_length=3)] = None
+
+    class _GoodStringBound(SQLModelBase):
+        x: Annotated[_StrBoundTV | None, PlainSerializer(str), Field(max_length=3)] = None
+
+    assert _GoodStringBound(x=None).x is None
+    assert _GoodStringBound(x='ab').x == 'ab'
+    with pytest.raises(ValidationError):
+        _GoodStringBound(x='abcd')
+
+    with pytest.raises(TypeError):
+        class _BadStringBoundValidator(SQLModelBase):
+            x: Annotated[_StrBoundTV | None, BeforeValidator(lambda v: v), Field(max_length=3)] = None
+
+    class _GoodRegexEngine(SQLModelBase):
+        model_config = SQLModelExtConfig(regex_engine='python-re')
+        x: Annotated[str | None, StringConstraints(pattern=r'^(?!bad)\w+$'), PlainSerializer(str), Field(max_length=5)] = None
+
+    assert _GoodRegexEngine(x=None).x is None
+    assert _GoodRegexEngine(x='good').x == 'good'
+    with pytest.raises(ValidationError):
+        _GoodRegexEngine(x='bad')
+
+    class _GoodDeferredArbitrary(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True, arbitrary_types_allowed=True)
+        x: Annotated[_CustomSeq | None, PlainSerializer(lambda v: str(v)), Field(max_length=3)] = None
+
+    assert _GoodDeferredArbitrary(x=None).x is None
+
+
+def test_pair4_b1_mutually_recursive_models_and_self_bound_typevar_with_serializer() -> None:
+    """Pair4 B1: _stays_nullable must include {model.__name__: model} so mutually recursive models and self-bound TypeVars build."""
+    global _Pair4MutB, _Pair4SelfNode
+
+    class _Pair4MutB(SQLModelBase):
+        a: Annotated[list[_Pair4MutA] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None
+
+    _Pair4MutA.model_rebuild()
+    assert _Pair4MutB(a=None).a is None
+    assert _Pair4MutA(b=_Pair4MutB(a=None)).b is not None
+
+    class _Pair4SelfNode(SQLModelBase):
+        children: Annotated[list[_Pair4SelfTV] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None
+
+    assert _Pair4SelfNode(children=None).children is None
+
+
+def test_pair4_b2_model_rebuild_namespace_available_to_stays_nullable() -> None:
+    """Pair4 B2: _stays_nullable must see the namespace used by model_rebuild() (both explicit _types_namespace and caller locals)."""
+    class _Pair4LocalC(SQLModelBase):
+        v: int = 1
+
+    _Pair4RebuildB.model_rebuild(_types_namespace={'_Pair4LocalC': _Pair4LocalC})
+    _Pair4RebuildA.model_rebuild(_types_namespace={'_Pair4LocalC': _Pair4LocalC})
+    assert _Pair4RebuildB(a=None).a is None
+    assert _Pair4RebuildB(a=[_Pair4RebuildA(c=_Pair4LocalC())]).a is not None
+
+    class _Pair4LocalC2(SQLModelBase):
+        v: int = 2
+
+    _Pair4RebuildB2.model_rebuild()
+    _Pair4RebuildA2.model_rebuild()
+    assert _Pair4RebuildB2(a=None).a is None
+    assert _Pair4RebuildB2(a=[_Pair4RebuildA2(c=_Pair4LocalC2())]).a is not None
