@@ -199,6 +199,17 @@ class _Final6LaterDefined(SQLModelBase):
     v: int
 
 
+_final7_pkg = types.ModuleType('_final7_pkg')
+_FINAL7_NOT_A_TYPE = 42
+type _Final7FinalUnion = Final[bool | int]  # pyright: ignore[reportInvalidTypeForm]
+type _Final7LazyAttr = _final7_pkg.MissingSubmod  # pyright: ignore[reportInvalidTypeForm]
+type _Final7LazyStrAttr = '_final7_pkg.MissingSubmod'  # pyright: ignore[reportInvalidTypeForm]
+type _Final7LazyBound[T: _final7_pkg.MissingSubmod] = Callable[[T], T]  # pyright: ignore[reportInvalidTypeForm]
+type _Final7LazyTypeErr = 1 | int  # pyright: ignore[reportInvalidTypeForm]
+type _Final7LazyNonTypeUnion = Union['_FINAL7_NOT_A_TYPE', int]  # pyright: ignore[reportInvalidTypeForm]
+_Final7AttrBoundTV = TypeVar('_Final7AttrBoundTV', bound='_final7_pkg.MissingSubmod')  # pyright: ignore[reportInvalidTypeForm]
+
+
 class _Final3AutoRebuildModel(SQLModelBase):
     x: Annotated[list['_Final3AutoLocalTarget'] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None  # pyright: ignore[reportUndefinedVariable]
 
@@ -2219,6 +2230,145 @@ def test_pair8_b1_fix_guards() -> None:
         _RebuiltBadWrap.model_rebuild(
             _types_namespace={'_Pair8Target': _Pair8Target, '_Pair8Wrap': _Pair8Wrap, 'Annotated': Annotated, 'Field': Field},
         )
+
+
+# ==================== Final-review 7: supplemental coverage & B1/B2 repros ====================
+
+
+def test_final7_supplemental_coverage() -> None:
+    """Supplemental coverage: model_rebuild(_types_namespace={}), create_model local rebuild, NewType(int|None), 2-level partial with Strict/multi-union, FieldInfo-with-validator."""
+    # 1. model_rebuild(_types_namespace={}) does not fall back to caller locals (matches Pydantic)
+    class _EmptyNsModel(SQLModelBase):
+        x: Annotated['_EmptyNsLocal', Field(ge=1)]  # pyright: ignore[reportUndefinedVariable]
+
+    _EmptyNsLocal = bool | int
+    with pytest.raises(PydanticUndefinedAnnotation):
+        _EmptyNsModel.model_rebuild(_types_namespace={})
+    assert _EmptyNsModel.__pydantic_complete__ is False
+    with pytest.raises(TypeError):
+        _EmptyNsModel.model_rebuild()
+    assert _EmptyNsModel.__pydantic_complete__ is False
+
+    # 2. create_model with local forward ref defers until model_rebuild(), then rejects
+    _CreateLocalInt = int
+    dyn = create_model(
+        '_Final7DynLocal',
+        __base__=SQLModelBase,
+        x=(Annotated['_CreateLocalInt | None', BeforeValidator(lambda v: v), Field(ge=1)], None),  # pyright: ignore[reportUndefinedVariable]
+    )
+    assert dyn.__pydantic_complete__ is False
+    with pytest.raises(TypeError):
+        dyn.model_rebuild()
+    assert dyn.__pydantic_complete__ is False
+    del _EmptyNsLocal, _CreateLocalInt
+
+    # 3. NewType wrapping int | None stays nullable in Pydantic and accepts None
+    _NtOptInt = NewType('_Final7NtOptInt', int | None)
+
+    class _GoodNtOpt(SQLModelBase):
+        x: Annotated[_NtOptInt, Field(ge=1)] = _NtOptInt(None)
+
+    assert _GoodNtOpt(x=_NtOptInt(None)).x is None
+    assert _GoodNtOpt(x=_NtOptInt(5)).x == 5
+    with pytest.raises(ValidationError):
+        _GoodNtOpt(x=_NtOptInt(0))
+
+    # 4. 2-level partial=True from Strict + multi-member union with alias
+    class _MultiAliasBase(SQLModelBase):
+        s: Annotated[int | None, PydanticField(strict=True)] = None
+        u: bool | Annotated[int, Field(ge=10)] = Field(alias='v')
+
+    class _MultiAliasPatch1(_MultiAliasBase, partial=True):
+        pass
+
+    class _MultiAliasPatch2(_MultiAliasPatch1, partial=True):
+        pass
+
+    assert _MultiAliasPatch1().u is Unset
+    assert _MultiAliasPatch2().s is Unset
+    assert _MultiAliasPatch1(v=True).u is True
+    assert _MultiAliasPatch1(v=10).u == 10
+    with pytest.raises(ValidationError):
+        _MultiAliasPatch1(v=5)
+
+    # 5. FieldInfo carrying a BeforeValidator inside Annotated on T | None is expanded and rejected
+    fi_with_bv = pydantic.fields.FieldInfo.from_annotation(Annotated[str, BeforeValidator(lambda v: v)])
+    with pytest.raises(TypeError):
+        class _BadFiWithBv(SQLModelBase):
+            x: list[Annotated[str | None, fi_with_bv, Field(min_length=1)]]
+
+
+def test_final7_b1_final_wrapper_in_nested_and_alias_rejected() -> None:
+    """B1: Pydantic unwraps Final[T] in nested positions and aliases; _union_level_constraints and _resolve must unwrap Final too."""
+    # 1. Nested Final[bool | int] with constraint (typing.Final & typing_extensions.Final)
+    with pytest.raises(TypeError):
+        class _BadNestedFinal(SQLModelBase):
+            x: list[Annotated[Final[bool | int], Field(ge=10)]]  # pyright: ignore[reportInvalidTypeForm]
+
+    with pytest.raises(TypeError):
+        class _BadNestedTeFinal(SQLModelBase):
+            x: list[Annotated[te.Final[bool | int], Field(ge=10)]]  # pyright: ignore[reportInvalidTypeForm]
+
+    # 2. Type alias whose value is Final[bool | int] with outer constraint
+    with pytest.raises(TypeError):
+        class _BadAliasFinal(SQLModelBase):
+            x: Annotated[_Final7FinalUnion, Field(ge=10)]
+
+    # 3. Nested Final[str | None] behind BeforeValidator + constraint (runtime bare TypeError on None)
+    with pytest.raises(TypeError):
+        class _BadNestedFinalValidator(SQLModelBase):
+            x: list[Annotated[Final[str | None], BeforeValidator(lambda v: v), Field(min_length=1)]]  # pyright: ignore[reportInvalidTypeForm]
+
+    # 4. Valid guard: nested Final[int | None] with constraint in front stays allowed
+    class _GoodNestedFinalOpt(SQLModelBase):
+        x: list[Annotated[Final[int | None], Field(ge=1)]]  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _GoodNestedFinalOpt(x=[None, 2]).x == [None, 2]
+    with pytest.raises(ValidationError):
+        _GoodNestedFinalOpt(x=[0])
+
+
+def test_final7_b2_lazy_attribute_and_type_error_in_non_schema_positions() -> None:
+    """B2: lazy PEP 695/696 aliases and TypeVars raising AttributeError (e.g. TYPE_CHECKING submodule) or TypeError in non-schema positions must not crash SQLModelBase."""
+    T = TypeVar('T')
+
+    class _Opaque(Generic[T]):
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.any_schema()
+
+    class _BmNonSchema(BaseModel):
+        cb_attr: Callable[..., _Final7LazyAttr]
+        op_attr: _Opaque[_Final7LazyAttr]
+        cb_str_attr: Callable[..., _Final7LazyStrAttr]
+        cb_tv_attr: Callable[..., _Final7AttrBoundTV]
+        cb_bound: _Final7LazyBound
+        cb_type_err: Callable[..., _Final7LazyTypeErr]
+        cb_non_type_union: Callable[..., _Final7LazyNonTypeUnion]
+
+    assert _BmNonSchema.__pydantic_complete__ is True
+
+    class _SmNonSchema(SQLModelBase):
+        cb_attr: Callable[..., _Final7LazyAttr]
+        op_attr: _Opaque[_Final7LazyAttr]
+        cb_str_attr: Callable[..., _Final7LazyStrAttr]
+        cb_tv_attr: Callable[..., _Final7AttrBoundTV]
+        cb_bound: _Final7LazyBound
+        cb_type_err: Callable[..., _Final7LazyTypeErr]
+        cb_non_type_union: Callable[..., _Final7LazyNonTypeUnion]
+
+    assert _SmNonSchema.__pydantic_complete__ is True
+    inst = _SmNonSchema(
+        cb_attr=lambda: None,
+        op_attr='ok',
+        cb_str_attr=lambda: None,
+        cb_tv_attr=lambda: None,
+        cb_bound=lambda x: x,
+        cb_type_err=lambda: None,
+        cb_non_type_union=lambda: None,
+    )
+    assert inst.op_attr == 'ok'
+
 
 
 
