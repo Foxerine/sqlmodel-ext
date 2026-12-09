@@ -5667,11 +5667,215 @@ def test_final14_r4_made_validated_interleaving_guards() -> None:
             ]
 
 
+type _Final15Union = int | str
+type _Final15RecAfter = list[Annotated[_Final15RecAfter, AfterValidator(lambda v: v), Field(min_length=1)]] | int
+type _Final15GenPlain[T] = Annotated[T, PlainValidator(lambda v: 1), Field(ge=1)]
 
 
+def test_final15_b1_fixed_ref_overwritten_after_after_or_wrap_validator_rejected() -> None:
+    """B1: a fixed ref wrapped by AfterValidator/WrapValidator and later overwritten to union/nullable crashes at runtime."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    class _MakeNullRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.nullable_schema(core_schema.int_schema(), ref=self._ref)
+
+    class _PeekNullAfter:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            _ = handler.generate_schema(Annotated[int, _MakeNullRef(self._ref)])
+            return inner
+
+    # 1. AfterValidator + later tuple element overwrites ref to union
+    class _BMAfterUnion(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-after-u'), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-after-u')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMAfterUnion.model_validate({'x': ('abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SMAfterUnion\.x attaches the constraint'):
+        class _SMAfterUnion(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntRef('f15-after-u'), AfterValidator(lambda v: v), Field(ge=1)],
+                Annotated[int, _MakeUnionRef('f15-after-u')],
+            ]
+
+    # 2. AfterValidator + later tuple element overwrites ref to nullable
+    class _BMAfterNull(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-after-n'), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _MakeNullRef('f15-after-n')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMAfterNull.model_validate({'x': (None, None)})
+
+    with pytest.raises(TypeError, match=r'_SMAfterNull\.x attaches the constraint'):
+        class _SMAfterNull(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntRef('f15-after-n'), AfterValidator(lambda v: v), Field(ge=1)],
+                Annotated[int, _MakeNullRef('f15-after-n')],
+            ]
+
+    # 3. WrapValidator + later tuple element overwrites ref to union
+    class _BMWrapUnion(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-wrap-u'), WrapValidator(lambda v, h: h(v)), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-wrap-u')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMWrapUnion.model_validate({'x': ('abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SMWrapUnion\.x attaches the constraint'):
+        class _SMWrapUnion(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntRef('f15-wrap-u'), WrapValidator(lambda v, h: h(v)), Field(ge=1)],
+                Annotated[int, _MakeUnionRef('f15-wrap-u')],
+            ]
+
+    # 4. Peek hook overwrites ref to nullable right after AfterValidator, before Field(ge=1)
+    class _BMPeekAfter(BaseModel):
+        x: Annotated[int, _MakeIntRef('f15-peek-n'), AfterValidator(lambda v: v), _PeekNullAfter('f15-peek-n'), Field(ge=1)]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMPeekAfter.model_validate({'x': None})
+
+    with pytest.raises(TypeError, match=r'_SMPeekAfter\.x attaches the constraint'):
+        class _SMPeekAfter(SQLModelBase):
+            x: Annotated[int, _MakeIntRef('f15-peek-n'), AfterValidator(lambda v: v), _PeekNullAfter('f15-peek-n'), Field(ge=1)]
 
 
+def test_final15_b2_inplace_resolved_definition_mutation_rejected() -> None:
+    """B2: mutating a resolved definition in place cannot hide a prior constrained union or Q3 union->single rewrite."""
+    class _MutateDefReturnRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            raw: Any = handler.resolve_ref_schema(s)
+            ref = s['schema_ref'] if s['type'] == 'definition-ref' else ''
+            raw.clear()
+            raw.update(core_schema.int_schema(ref=ref))
+            return s
+
+    # 1. Place 1 applies Field(ge=1) to union alias (Pydantic copies union), Place 2 mutates defs[U] in place -> runtime TypeError
+    class _BMMutateAfterConstraint(BaseModel):
+        x: tuple[Annotated[_Final15Union, Field(ge=1)], Annotated[_Final15Union, _MutateDefReturnRef()]]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMMutateAfterConstraint.model_validate({'x': ('abc', 1)})
+
+    with pytest.raises(TypeError, match=r'_SMMutateAfterConstraint\.x attaches the constraint'):
+        class _SMMutateAfterConstraint(SQLModelBase):
+            x: tuple[Annotated[_Final15Union, Field(ge=1)], Annotated[_Final15Union, _MutateDefReturnRef()]]
+
+    # 2. Single field: hook mutates resolved union definition to int in place and returns original ref (Q3)
+    with pytest.raises(TypeError, match=r'_SMMutateSingle\.x attaches the constraint'):
+        class _SMMutateSingle(SQLModelBase):
+            x: Annotated[_Final15Union, _MutateDefReturnRef(), Field(ge=1)]
 
 
+def test_final15_supplemental_guards() -> None:
+    """Supplemental guards: generic dataclass/TypedDict/unbuilt BaseModel PlainValidator probe, recursive AfterValidator alias, class definitions_schema."""
+    class _Opaque:
+        pass
 
+    # 1. Generic alias / dataclass / TypedDict / unbuilt BaseModel with PlainValidator probe
+    with pytest.raises(TypeError, match=r'_BadGenPlain\.x attaches the constraint'):
+        class _BadGenPlain(SQLModelBase):
+            x: _Final15GenPlain[_Opaque | int]
+
+    class _OkGenPlain(SQLModelBase):
+        x: _Final15GenPlain[_Opaque]
+
+    assert _OkGenPlain.model_validate({'x': _Opaque()}).x == 1
+
+    @dataclasses.dataclass
+    class _Box[T]:
+        v: Annotated[T, PlainValidator(lambda x: 1), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_BadBox\.x attaches the constraint'):
+        class _BadBox(SQLModelBase):
+            x: _Box[_Opaque | int]
+
+    class _OkBox(SQLModelBase):
+        x: _Box[_Opaque]
+
+    assert _OkBox.model_validate({'x': {'v': _Opaque()}}).x.v == 1
+
+    class _TD[T](TypedDict):
+        v: Annotated[T, PlainValidator(lambda x: 1), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_BadTD\.x attaches the constraint'):
+        class _BadTD(SQLModelBase):
+            x: _TD[_Opaque | int]
+
+    _T = TypeVar('_T')
+
+    class _DeferredPlainBase(BaseModel, Generic[_T]):
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(defer_build=True)
+        v: Annotated[_T, PlainValidator(lambda x: 1), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_BadDeferredBase\.x attaches the constraint'):
+        class _BadDeferredBase(SQLModelBase):
+            x: _DeferredPlainBase[_Opaque | int]
+
+    # 2. Recursive PEP 695 alias with AfterValidator inside its own definition
+    with pytest.raises(TypeError, match=r'_BadRecAfter\.x attaches the constraint'):
+        class _BadRecAfter(SQLModelBase):
+            x: _Final15RecAfter
+
+    # 3. Custom class returning definitions_schema with union is unpacked and rejected
+    class _DefsUnionClass:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.definitions_schema(
+                core_schema.definition_reference_schema('f15-cls-u'),
+                [core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref='f15-cls-u')],
+            )
+
+    with pytest.raises(TypeError, match=r'_BadDefsClass\.x attaches the constraint'):
+        class _BadDefsClass(SQLModelBase):
+            x: Annotated[_DefsUnionClass, Field(ge=1)]
+
+    # 4. Table class: Annotated[str | None, BeforeValidator, Field(min_length=1)] stays valid
+    class _F15TableNullableBefore(SQLModelBase, UUIDTableBaseMixin, table=True):
+        a: Annotated[str | None, BeforeValidator(lambda v: v), Field(min_length=1)] = None
+
+    assert _F15TableNullableBefore.model_validate({'a': None}).a is None
 
