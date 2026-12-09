@@ -6,6 +6,7 @@ Covers P1-P10 of ``SQLModelBase.__pydantic_on_complete__`` and
 (R2-B1..R2-B3/R2-NB1), and the pre-existing B2 STI queue regression marker.
 """
 import copy
+import dataclasses
 import json
 import os
 import pathlib
@@ -39,6 +40,7 @@ from pydantic import (
     PlainValidator,
     PydanticSchemaGenerationError,
     PydanticUndefinedAnnotation,
+    RootModel,
     SecretStr,
     SerializeAsAny,
     SkipValidation,
@@ -104,6 +106,9 @@ type _MutualA = _MutualB | int
 type _MutualB = _MutualA | str
 type _SingleIntAlias = int
 type _PairUnionAlias[T, U] = Annotated[T | U, Field(ge=1)]
+type _Final12RecUnion = bool | int | list[_Final12RecUnion]
+type _Final12JsonBoolInt = Json[bool | int]
+type _Final12JsonOptInt = Json[int | None]
 
 
 class _Cat(SQLModelBase):
@@ -4457,6 +4462,172 @@ def test_final11_b1_model_serializer_union_constraint_rejected() -> None:
                 model_config = SQLModelExtConfig(defer_build=False)
     finally:
         _ = sys.modules.pop('_final11_mod_ms', None)
+
+
+def test_final12_supplemental_guards() -> None:
+    """Final12 supplemental guards: Self in computed/serializer, wildcard serializer on computed-only model, json_schema_input_type, generic dataclass/TypedDict probes, and aliased Json unions."""
+    # Self in @computed_field, @field_serializer, @model_serializer
+    class _ValidSelf(SQLModelBase):
+        x: int = 1
+
+        @computed_field
+        @property
+        def me(self) -> Self | None:
+            return None
+
+        @field_serializer('x')
+        def _ser_x(self, v: int) -> Self | None:
+            _ = v
+            return None
+
+        @model_serializer
+        def _ser_m(self) -> dict[str, Self]:
+            return {}
+
+    assert _ValidSelf(x=1).model_dump() == {}
+
+    with pytest.raises(TypeError, match=r'_BadSelfSer\._ser_m attaches the constraint'):
+        class _BadSelfSer(SQLModelBase):
+            x: int = 1
+
+            @model_serializer
+            def _ser_m(self) -> Annotated[Self | int, Field(ge=1)]:
+                return 1
+
+    with pytest.raises(TypeError, match=r'_BadSelfComp\.me attaches the constraint'):
+        class _BadSelfComp(SQLModelBase):
+            x: int = 1
+
+            @computed_field
+            @property
+            def me(self) -> Annotated[Self | int, Field(ge=1)]:
+                return 1
+
+    # @field_serializer('*') on a model with only a @computed_field (no regular fields)
+    with pytest.raises(TypeError, match=r'_BadWildcardCompSer\.c attaches the constraint'):
+        class _BadWildcardCompSer(SQLModelBase):
+            @computed_field
+            @property
+            def c(self) -> int:
+                return 1
+
+            @field_serializer('*')
+            def _ser_all(self, v: Any) -> Annotated[bool | int, Field(ge=1)]:
+                return v
+
+    # PlainValidator json_schema_input_type: constrained union inside input type rejected; unconstrained union input on plain int allowed
+    with pytest.raises(TypeError, match=r'_BadJsonInputType\.x attaches the constraint'):
+        class _BadJsonInputType(SQLModelBase):
+            x: Annotated[
+                int,
+                PlainValidator(lambda v: 1, json_schema_input_type=Annotated[bool | int, Field(ge=1)]),
+            ]
+
+    class _GoodJsonInputType(SQLModelBase):
+        x: Annotated[
+            int,
+            PlainValidator(lambda v: int(v), json_schema_input_type=bool | int),
+            Field(ge=1),
+        ]
+
+    assert _GoodJsonInputType(x=5).x == 5
+
+    # Generic dataclass and TypedDict with PlainValidator probe on opaque union vs opaque single type
+    class _Opaque12:
+        pass
+
+    _T12 = TypeVar('_T12')
+
+    @dataclasses.dataclass
+    class _GenDC(Generic[_T12]):
+        x: Annotated[_T12, PlainValidator(lambda v: 1), Field(ge=1)]
+
+    class _GenTD(TypedDict, Generic[_T12]):
+        x: Annotated[_T12, PlainValidator(lambda v: 1), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_BadGenDC\.dc attaches the constraint'):
+        class _BadGenDC(SQLModelBase):
+            dc: _GenDC[_Opaque12 | int]
+
+    with pytest.raises(TypeError, match=r'_BadGenTD\.td attaches the constraint'):
+        class _BadGenTD(SQLModelBase):
+            td: _GenTD[_Opaque12 | int]
+
+    class _GoodGenDC(SQLModelBase):
+        dc: _GenDC[_Opaque12]
+
+    assert _GoodGenDC.model_validate({'dc': {'x': 'raw'}}).dc.x == 1
+
+    # Aliased Json[bool | int] and Json[int | None] with outer constraint
+    with pytest.raises(TypeError, match=r'_BadJsonAliasUnion\.x attaches the constraint'):
+        class _BadJsonAliasUnion(SQLModelBase):
+            x: Annotated[_Final12JsonBoolInt, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_BadJsonAliasOpt\.x attaches the constraint'):
+        class _BadJsonAliasOpt(SQLModelBase):
+            x: Annotated[_Final12JsonOptInt, Field(ge=1)]
+
+
+def test_final12_b1_root_model_nullable_not_false_positive_in_keeps_none() -> None:
+    """Final12 B1 (Path A): ModelSchema ('model') is not a value-forwarding wrapper; _keeps_none must not descend into RootModel[int | None]['schema']."""
+    class _NullableIntRoot(RootModel[int | None]):
+        def __len__(self) -> int:
+            return 0 if self.root is None else self.root
+
+    class _WrapOnlyNonNull:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            assert inner['type'] == 'nullable'
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(lambda v: v, inner['schema']),
+            )
+
+    class _BMRootOpt(BaseModel):
+        x: Annotated[_NullableIntRoot | None, _WrapOnlyNonNull(), Field(max_length=5)]
+
+    assert _BMRootOpt.model_validate({'x': None}).x is None
+    assert _BMRootOpt.model_validate({'x': 3}).x == _NullableIntRoot(3)
+    assert _BMRootOpt.model_validate({'x': _NullableIntRoot(None)}).x == _NullableIntRoot(None)
+    with pytest.raises(ValidationError):
+        _ = _BMRootOpt.model_validate({'x': 10})
+
+    class _SMRootOpt(SQLModelBase):
+        x: Annotated[_NullableIntRoot | None, _WrapOnlyNonNull(), Field(max_length=5)]
+
+    assert _SMRootOpt.model_validate({'x': None}).x is None
+    assert _SMRootOpt.model_validate({'x': 3}).x == _NullableIntRoot(3)
+    with pytest.raises(ValidationError):
+        _ = _SMRootOpt.model_validate({'x': 10})
+
+
+def test_final12_b1_root_model_resolve_ref_not_false_positive_in_traced_handler() -> None:
+    """Final12 B1 (Path B): _TracedHandler.resolve_ref_schema must not treat RootModel['schema'] as a value-chain ref for the single RootModel class."""
+    class _RecUnionRoot(RootModel[_Final12RecUnion]):
+        def __len__(self) -> int:
+            return 1
+
+    class _InspectRootHook:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            defn = handler.resolve_ref_schema(s)
+            assert defn['type'] == 'model'
+            _ = handler.resolve_ref_schema(defn['schema'])
+            return core_schema.no_info_after_validator_function(lambda v: v, s)
+
+    class _BMRootRec(BaseModel):
+        x: Annotated[_RecUnionRoot, _InspectRootHook(), Field(max_length=5)]
+
+    assert _BMRootRec.model_validate({'x': True}).x == _RecUnionRoot(True)
+
+    class _SMRootRec(SQLModelBase):
+        x: Annotated[_RecUnionRoot, _InspectRootHook(), Field(max_length=5)]
+
+    assert _SMRootRec.model_validate({'x': True}).x == _RecUnionRoot(True)
+
 
 
 
