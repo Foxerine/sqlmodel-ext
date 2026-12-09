@@ -32,6 +32,7 @@ from pydantic._internal._known_annotated_metadata import (  # Internal API: Pyda
     collect_known_metadata,
     expand_grouped_metadata,
 )
+from pydantic._internal._model_construction import unpack_lenient_weakvaluedict  # Internal API: reads __pydantic_parent_namespace__ as Pydantic does; same signature 2.12 - 2.14
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema as pydantic_core_schema
@@ -461,7 +462,7 @@ _UNION_CONSTRAINTS: typing.Final = frozenset({'union_mode'})
 """The constraints Pydantic defines for a union itself; every other known constraint on a union is rejected."""
 
 
-def _stays_nullable(union: Any, metadata: Sequence[Any]) -> bool:
+def _stays_nullable(union: Any, metadata: Sequence[Any], model: type[BaseModel]) -> bool:
     """
     Whether Pydantic's schema for ``union`` (a ``T | None``) is still the nullable one after ``metadata`` is applied.
 
@@ -473,10 +474,24 @@ def _stays_nullable(union: Any, metadata: Sequence[Any]) -> bool:
     ``FieldInfo`` items are left out: their constraints are already expanded
     into ``metadata``, and their other attributes, which do not change the
     schema type, would make Pydantic warn outside a model field.
+
+    The schema is built in the field's context, as Pydantic builds the
+    field's: with ``model``'s config (without ``arbitrary_types_allowed`` or
+    ``regex_engine`` a valid field may not build at all) and in ``model``'s
+    namespace (a type variable's bound may be a string naming a type there).
     """
     items = [item for item in metadata if not isinstance(item, FieldInfo)]
     annotated: Any = typing.Annotated[tuple([union, *items])]  # built at runtime, not a static type form
-    schema = TypeAdapter[Any](annotated).core_schema
+    config = model.model_config.copy()
+    config['defer_build'] = True  # built once, by the rebuild below, in the model's namespace
+    adapter = TypeAdapter[Any](annotated, config=config)
+    module = sys.modules.get(model.__module__)
+    namespace = {
+        **(vars(module) if module is not None else {}),
+        **(unpack_lenient_weakvaluedict(model.__pydantic_parent_namespace__) or {}),
+    }
+    _ = adapter.rebuild(force=True, _types_namespace=namespace)
+    schema = adapter.core_schema
     if schema['type'] == 'definitions':  # only ever the outermost layer, when the type has references
         schema = schema['schema']
     return schema['type'] == 'nullable'
@@ -546,6 +561,7 @@ def _resolve(annotation: Any) -> Any:
 
 def _union_level_constraints(
         annotation: Any,
+        model: type[BaseModel],
         metadata: Sequence[Any] = (),
         expanding: tuple[Any, ...] = (),
 ) -> list[tuple[Any, list[str]]]:
@@ -607,6 +623,7 @@ def _union_level_constraints(
     union to it.
 
     :param annotation: a field's ``FieldInfo.annotation``, or any part of an annotation
+    :param model: the model the field belongs to (its config and namespace, for ``_stays_nullable``)
     :param metadata: the metadata Pydantic applies to ``annotation`` (a field's ``FieldInfo.metadata``)
     :param expanding: the alias annotations (``Json``, ``Tree[int]``) being expanded on the current path
     :returns: ``(union, constraint names)`` for each offending place, outermost first
@@ -627,17 +644,17 @@ def _union_level_constraints(
         value_origin = get_origin(_resolve(value))
         if names and (value_origin is types.UnionType or value_origin is TYPING_UNION):
             found.append((annotation, names))
-        found.extend(_union_level_constraints(value, (), (*expanding, annotation)))
+        found.extend(_union_level_constraints(value, model, (), (*expanding, annotation)))
         return found
     if isinstance(annotation, typing.TypeVar):
         target = _type_var_target(annotation)
-        return [] if target is None else _union_level_constraints(target, metadata, expanding)
+        return [] if target is None else _union_level_constraints(target, model, metadata, expanding)
     if isinstance(annotation, typing.NewType):
         # Pydantic validates a ``NewType`` inline as its supertype.
-        return _union_level_constraints(annotation.__supertype__, metadata, expanding)
+        return _union_level_constraints(annotation.__supertype__, model, metadata, expanding)
     if origin is typing.Annotated:
         inner, *inner_metadata = get_args(annotation)
-        return _union_level_constraints(inner, [*inner_metadata, *metadata], expanding)
+        return _union_level_constraints(inner, model, [*inner_metadata, *metadata], expanding)
     args = get_args(annotation)
     found = []
     if origin is types.UnionType or origin is TYPING_UNION:
@@ -653,14 +670,14 @@ def _union_level_constraints(
                     index + 1 for index, item in enumerate(expanded)
                     if hasattr(item, '__get_pydantic_core_schema__')
                     and _known_constraints(expanded[index + 1:])
-                    and not _stays_nullable(annotation, expanded[:index + 1])
+                    and not _stays_nullable(annotation, expanded[:index + 1], model)
                 ),
                 len(expanded),
             )
             names = _known_constraints(expanded[cut:])
             if names:
                 found.append((annotation, names))
-            found.extend(_union_level_constraints(members[0], expanded[:cut], expanding))
+            found.extend(_union_level_constraints(members[0], model, expanded[:cut], expanding))
             return found
         names = _known_constraints(metadata)
         if names:
@@ -668,7 +685,7 @@ def _union_level_constraints(
     elif origin is typing.Literal:
         return found
     for arg in args:
-        found.extend(_union_level_constraints(arg, (), expanding))
+        found.extend(_union_level_constraints(arg, model, (), expanding))
     return found
 
 
@@ -2277,7 +2294,7 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
         """
         super().__pydantic_on_complete__()
         for name, field_info in cls.model_fields.items():
-            offending = _union_level_constraints(field_info.annotation, field_info.metadata)
+            offending = _union_level_constraints(field_info.annotation, cls, field_info.metadata)
             if offending:
                 union, constraints = offending[0]
                 raise TypeError(
