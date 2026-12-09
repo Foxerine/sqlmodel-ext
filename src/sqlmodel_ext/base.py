@@ -619,19 +619,29 @@ def _result_schema(schema: pydantic_core_schema.CoreSchema) -> pydantic_core_sch
 
 
 class _Node(NamedTuple):
-    """One schema of a value chain as it was: its type and the identity of the schemas it handed the value to."""
+    """One schema of a value chain as it was: its type and where it handed the value -- the schemas, or the definition referred to."""
 
     schema: pydantic_core_schema.CoreSchema
     type: str
     children: tuple[int, ...]
+    """The identity of each of ``_value_children(schema)``."""
+    ref: str | None
+    """The ``schema_ref`` of a ``definition-ref``."""
+
+    @classmethod
+    def of(cls, schema: pydantic_core_schema.CoreSchema) -> Self:
+        """``schema`` as it is now; equal to an earlier ``_Node`` of it as long as it was not changed in place since."""
+        return cls(
+            schema,
+            schema['type'],
+            tuple(id(child) for child in _value_children(schema)),
+            schema['schema_ref'] if schema['type'] == 'definition-ref' else None,
+        )
 
 
 def _shape(schema: pydantic_core_schema.CoreSchema) -> tuple[_Node, ...]:
     """Every schema in ``_value_schemas(schema)`` as it is now, to tell later which of them a hook changed in place."""
-    return tuple(
-        _Node(node, node['type'], tuple(id(child) for child in _value_children(node)))
-        for node in _value_schemas(schema)
-    )
+    return tuple(_Node.of(node) for node in _value_schemas(schema))
 
 
 class _Obtained(NamedTuple):
@@ -778,7 +788,10 @@ with warnings.catch_warnings():
           obtained). A hook that gives its schema a
           ``ref`` gets back a reference to it; its schema is the definition
           (not so for a reference to a definition it obtained, which is
-          shared). When the hook's schema is a ``nullable``, Pydantic applies
+          shared). A reference stands for the definition it stood for when a
+          constraint was applied to it, or when a hook obtained it -- a hook may
+          give the same ``ref`` to its schema in several places, each replacing
+          the definition (``_definition``). When the hook's schema is a ``nullable``, Pydantic applies
           the constraint to the schema inside it, which is made out of what the
           hook obtained if a ``nullable`` is left below it -- what it obtained,
           a copy, a definition of ``T | None`` let ``None`` through
@@ -818,6 +831,13 @@ with warnings.catch_warnings():
             super().__init__(config_wrapper, ns_resolver, typevars_map)
             self._applications: list[_ConstraintApplication] = []
             self._derivations: dict[int, _Derivation] = {}
+            self._definitions_at: dict[int, tuple[pydantic_core_schema.CoreSchema, pydantic_core_schema.CoreSchema]] = {}
+            """
+            By reference: the reference and the definition it stood for when its meaning was fixed (``_definition``).
+
+            That is when a constraint was applied to it, and when a hook
+            obtained it, for the copy kept as obtained (``_frozen``).
+            """
             self._sources: list[Any] = []
             self._declared_unions: dict[int, bool] = {}
             """``_generates_union`` results by the derivation's schema, so that each is generated once."""
@@ -972,6 +992,13 @@ with warnings.catch_warnings():
                 and (names := _known_constraints([metadata]))
             ):
                 self._applications.append(_ConstraintApplication(schema, names, self._sources[-1] if self._sources else None))
+                # Pydantic applies a constraint on a reference to a copy of the definition as it is now; a later
+                # schema given the same ``ref`` (a hook's fixed one) replaces the definition.
+                if (
+                    schema['type'] == 'definition-ref'
+                    and (target := self.defs.get_schema_from_ref(schema['schema_ref'])) is not None
+                ):
+                    self._definitions_at[id(schema)] = (schema, target)
             # ``False``: Pydantic has emitted these warnings when it generated the field.
             result = super()._apply_single_annotation(schema, metadata, False)
             if result is not schema and result['type'] not in _UNION_SCHEMA_TYPES:
@@ -1024,9 +1051,7 @@ with warnings.catch_warnings():
                 for entry in mine:
                     inside_nullable = False
                     for node in entry.shape:  # as obtained, depth first
-                        if node.schema['type'] == node.type and tuple(
-                            id(child) for child in _value_children(node.schema)
-                        ) == node.children:
+                        if _Node.of(node.schema) == node:
                             (non_null_as_is if inside_nullable else obtained_as_is).add(id(node.schema))
                         if node.type != 'nullable':
                             break
@@ -1074,6 +1099,8 @@ with warnings.catch_warnings():
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
                 self._derivations[id(copied)] = derivation._replace(schema=copied)
+            if schema['type'] == 'definition-ref' and (target := self._definition(schema)) is not None:
+                self._definitions_at[id(copied)] = (copied, target)
             if copied['type'] in _VALUE_WRAPPER_TYPES and 'schema' in copied and (inner := copied.get('schema')) is not None:
                 copied['schema'] = self._frozen(inner)
             if copied['type'] == 'chain':
@@ -1085,6 +1112,25 @@ with warnings.catch_warnings():
                 copied['lax_schema'] = self._frozen(copied['lax_schema'])
                 copied['strict_schema'] = self._frozen(copied['strict_schema'])
             return copied
+
+        def _definition(
+                self,
+                reference: pydantic_core_schema.DefinitionReferenceSchema,
+        ) -> pydantic_core_schema.CoreSchema | None:
+            """
+            The definition ``reference`` stands for here.
+
+            That is the one it stood for when its meaning was fixed
+            (``_definitions_at``), or else the one now -- the one Pydantic
+            validates with -- or ``None`` before it exists (a recursive alias
+            referring to itself). A hook may give the same ``ref`` to the schema
+            it makes in each place (``int_schema(ref='x')``): each replaces the
+            definition, which is then the last one.
+            """
+            fixed = self._definitions_at.get(id(reference))
+            if fixed is not None and fixed[0] is reference:
+                return fixed[1]
+            return self.defs.get_schema_from_ref(reference['schema_ref'])
 
         def _generates_union(self, declared: _Declared, non_null: bool) -> bool:
             """
@@ -1161,7 +1207,7 @@ with warnings.catch_warnings():
             if (
                 schema['type'] == 'definition-ref'
                 and (ref := schema['schema_ref']) not in followed
-                and (target := self.defs.get_schema_from_ref(ref)) is not None
+                and (target := self._definition(schema)) is not None
             ):
                 return self._non_null_part(target, followed | {ref})
             return schema, followed
@@ -1185,7 +1231,7 @@ with warnings.catch_warnings():
                 # ``ref`` (``nullable_schema(handler(source), ref=...)``), or a wrapper returning one's result.
             if schema['type'] == 'definition-ref':
                 ref = schema['schema_ref']
-                target = self.defs.get_schema_from_ref(ref)
+                target = self._definition(schema)
                 return ref not in followed and target is not None and self._stands_for_union(target, followed | {ref})
             if (inner := _result_schema(schema)) is not None:
                 return self._stands_for_union(inner, followed)
@@ -1207,7 +1253,7 @@ with warnings.catch_warnings():
                 if (
                     node['type'] == 'definition-ref'
                     and (ref := node['schema_ref']) not in followed
-                    and (target := self.defs.get_schema_from_ref(ref)) is not None
+                    and (target := self._definition(node)) is not None
                     and self._keeps_none(target, followed | {ref})
                 ):
                     return True
