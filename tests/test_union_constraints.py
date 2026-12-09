@@ -5,6 +5,7 @@ Covers P1-P10 of ``SQLModelBase.__pydantic_on_complete__`` and
 ``_union_level_constraints``, R1 fixes (B1/B3/B4/NB1), R2 fixes
 (R2-B1..R2-B3/R2-NB1), and the pre-existing B2 STI queue regression marker.
 """
+import copy
 import json
 import os
 import pathlib
@@ -46,6 +47,7 @@ from pydantic import (
     WrapSerializer,
     WrapValidator,
     create_model,
+    field_serializer,
     field_validator,
 )
 from pydantic import Field as PydanticField
@@ -2606,6 +2608,131 @@ def test_pair9_b4_field_discriminator_passed_to_recorder() -> None:
     assert _ExtRhsDisc.__pydantic_complete__ is True
     assert isinstance(_ExtAnnotatedDisc(x={'kind': 'cat'}).x, _Cat)
     assert isinstance(_ExtRhsDisc(x={'kind': 'dog'}).x, _Dog)
+
+
+# ==================== Pair9 Round 2: supplemental guards & R2-B1/R2-B2 repros ====================
+
+
+type _Pair9R2Id[T] = T
+type _Pair9R2FinalOpaqueNull = Final[_Pair9Opaque | None]  # pyright: ignore[reportInvalidTypeForm]  # Pydantic unwraps Final inside TypeAliasType
+_Pair9R2OpaqueTV = TypeVar('_Pair9R2OpaqueTV', _Pair9Opaque, int)
+
+
+def test_pair9_r2_supplemental_guards() -> None:
+    """Pair9 R2 guards: @field_serializer return type & rebuild, @field_validator(before) on nullable, DeepCopyHook on wrapped/union, NullableBeforeHook on nullable, reordered generate_schema."""
+    # 1. @field_serializer returning union-constrained type rejected; valid forward-ref return type rebuilds cleanly
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadSerRet(SQLModelBase):
+            x: int
+
+            @field_serializer('x')
+            def ser_x(self, v: int) -> Annotated[bool | int, Field(ge=10)]:
+                return v
+
+    class _SerFwdModel(SQLModelBase):
+        x: int
+
+        @field_serializer('x')
+        def ser_x(self, v: int) -> '_SerFwdRet':
+            return _SerFwdRet(a=v)
+
+    class _SerFwdRet(SQLModelBase):
+        a: int
+
+    _ = _SerFwdModel.model_rebuild()
+    assert _SerFwdModel(x=2).model_dump() == {'x': {'a': 2}}
+
+    # 2. @field_validator(mode='before') runs outside field metadata, so Annotated[int | None, Field(ge=1)] stays allowed
+    class _GoodFieldValOpt(SQLModelBase):
+        x: Annotated[int | None, Field(ge=1)] = None
+
+        @field_validator('x', mode='before')
+        @classmethod
+        def v_x(cls, v: Any) -> Any:
+            return v
+
+    assert _GoodFieldValOpt(x=None).x is None
+    assert _GoodFieldValOpt(x=3).x == 3
+
+    # 3. Guards against over-weakening R2-B1 fix: DeepCopyHook on wrapped nullable / union & NullableBeforeHook on nullable stay rejected
+    class _DeepCopyHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return copy.deepcopy(handler(source))
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadBeforeDeepCopy(SQLModelBase):
+            x: Annotated[int | None, BeforeValidator(lambda v: v), _DeepCopyHook(), Field(ge=1)] = None
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadUnionDeepCopy(SQLModelBase):
+            x: Annotated[bool | int, _DeepCopyHook(), Field(ge=10)]
+
+    class _NullableBeforeHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(lambda v: None if v == '' else v, handler(source)),
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullableBeforeOpt(SQLModelBase):
+            x: Annotated[int | None, _NullableBeforeHook(), Field(ge=1)] = None
+
+    # 4. Hook calling handler.generate_schema with equivalent reordered union still rejected
+    class _ReorderGenHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler.generate_schema(int | bool))
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadReorderGen(SQLModelBase):
+            x: Annotated[bool | int, _ReorderGenHook(), Field(ge=10)]
+
+
+def test_pair9_r2_b1_nullable_hook_non_union_inner_not_false_positive() -> None:
+    """R2-B1: hooks returning nullable(<non-union leaf>) (deepcopy, immutable inner copy, fresh int_schema) let Pydantic push ge onto int and must not false-positive."""
+    class _DeepCopyHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return copy.deepcopy(handler(source))
+
+    class _RewrapNullable:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            s = handler(source)
+            assert s['type'] == 'nullable'
+            return core_schema.nullable_schema({**s['schema'], 'metadata': {'tag': 1}})  # pyright: ignore[reportArgumentType]  # dict spread over CoreSchema keeps valid schema shape
+
+    class _FreshNullableInt:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(core_schema.int_schema())
+
+    class _GoodDeepCopyOpt(SQLModelBase):
+        x: Annotated[int | None, _DeepCopyHook(), Field(ge=1)] = None
+
+    class _GoodRewrapOpt(SQLModelBase):
+        x: Annotated[int | None, _RewrapNullable(), Field(ge=1)] = None
+
+    class _GoodFreshOpt(SQLModelBase):
+        x: Annotated[int | None, _FreshNullableInt(), Field(ge=1)] = None
+
+    for cls in (_GoodDeepCopyOpt, _GoodRewrapOpt, _GoodFreshOpt):
+        assert cls(x=None).x is None
+        assert cls(x=5).x == 5
+        with pytest.raises(ValidationError):
+            _ = cls(x=0)
+
+
+def test_pair9_r2_b2_plain_validator_generic_alias_final_typevar_opaque_union_rejected() -> None:
+    """R2-B2: PlainValidator over an ungeneratable union behind generic TypeAliasType, Final alias, or constrained TypeVar must be rejected."""
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadGenericIdOpaque(SQLModelBase):
+            x: Annotated[_Pair9R2Id[_Pair9Opaque | None], PlainValidator(lambda v: None), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadFinalOpaqueNull(SQLModelBase):
+            x: Annotated[_Pair9R2FinalOpaqueNull, PlainValidator(lambda v: None), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadTypeVarOpaque(SQLModelBase):
+            x: Annotated[_Pair9R2OpaqueTV, PlainValidator(lambda v: 1), Field(ge=1)]  # pyright: ignore[reportGeneralTypeIssues]  # standalone constrained TypeVar handled by Pydantic
+
 
 
 
