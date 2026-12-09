@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from contextvars import ContextVar
 from typing import Any, NamedTuple, Self, get_args, get_origin
 
-from pydantic import AliasChoices, BaseModel, PydanticSchemaGenerationError, PydanticUndefinedAnnotation, model_validator
+from pydantic import AliasChoices, BaseModel, model_validator
 from pydantic import Field as PydanticField
 from pydantic._internal._config import ConfigWrapper  # Internal API: a model's config as Pydantic's schema generation reads it; same signature 2.12 - 2.14
 from pydantic._internal._generate_schema import GenerateSchema  # Internal API: builds a field's schema as Pydantic does; same signature 2.12 - 2.14
@@ -557,15 +557,23 @@ def _stays_nullable(union: Any, metadata: Sequence[Any], field: _Field) -> bool:
     is generated, before Pydantic's cleaning, which is the schema its decision
     is made on; no validator or serializer is built and no plugin is called.
 
-    When the schema up to ``metadata``'s last item cannot be generated
-    (``PydanticSchemaGenerationError``, ``PydanticUndefinedAnnotation``), the
-    answer is ``True``: that item is not where constraints stop being moved
-    onto ``T``. Pydantic completed the model, so it does not generate that
-    schema as it is either: a later item produces the field's schema without
-    it (``PlainValidator`` does so on that error), or the position has no
+    When the schema up to ``metadata``'s last item cannot be generated -- with
+    any exception: Pydantic's own errors, a ``NameError`` from a lazily
+    evaluated type-parameter bound, a ``TypeError`` from arguments that do not
+    fit an alias, or whatever a hook raises -- the answer is ``True``: that
+    item is not where constraints stop being moved onto ``T``. Pydantic
+    completed the model, so it does not generate that schema as it is either:
+    a later item produces the field's schema without it (``PlainValidator``
+    does so on ``PydanticSchemaGenerationError``), or the position has no
     schema at all (``Callable[..., X]``, the arguments of an opaque type). The
     constraints behind the item are then never applied there; a later item
-    that does produce the schema is measured on its own.
+    that does produce the schema is measured on its own. The answer relies on
+    the schema being generated as Pydantic generates the field's (above): a
+    failure that came from generating it differently would read as "not a
+    boundary" too, and a constraint behind a validator would go unreported
+    rather than fail loudly. The tests that reject such constraints in
+    self-referencing, cross-module, rebuilt and ``handler.field_name`` fields
+    guard that.
     """
     generator = GenerateSchema(
         ConfigWrapper(field.model.model_config, check=False),
@@ -581,7 +589,7 @@ def _stays_nullable(union: Any, metadata: Sequence[Any], field: _Field) -> bool:
     with generator.model_type_stack.push(field.model), generator.field_name_stack.push(field.name):
         try:
             schema = generator.generate_schema(annotated)
-        except (PydanticSchemaGenerationError, PydanticUndefinedAnnotation):
+        except Exception:  # any failure: see the last paragraph of the docstring
             return True
     return schema['type'] == 'nullable'
 
@@ -621,13 +629,17 @@ def _expand_alias(annotation: Any, alias: typing_extensions.TypeAliasType, field
     :param annotation: ``alias`` itself, or ``alias[...]``
     :param alias: the ``TypeAliasType``
     :param field: the field being checked, with ``alias`` pushed on its resolver
+    :raises NameError: when Python cannot evaluate a lazily evaluated part --
+        the value of a ``type`` statement, or a left-out parameter's default;
+        the callers treat the alias as opaque (see ``_resolve``)
     """
+    raw = alias.__value__
     try:
-        value = eval_type(alias.__value__, *field.ns_resolver.types_namespace)
+        value = eval_type(raw, *field.ns_resolver.types_namespace)
     except NameError:
         # Not resolvable here, so not evaluated by Pydantic either (see ``_evaluated``); the walk
         # evaluates the value's parts one by one, leaving the ones that do not resolve as they are.
-        value = alias.__value__
+        value = raw
     try:
         return replace_types(value, get_standard_typevars_map(annotation))
     except TypeError:
@@ -645,6 +657,10 @@ def _type_var_target(type_var: typing_extensions.TypeVar, field: _Field) -> Any:
     read as Pydantic reads it (``_unsubstituted_typevar_schema``), whatever the
     Python version: ``typing.TypeVar`` has ``has_default()`` from 3.13 on,
     ``typing_extensions.TypeVar`` on every version.
+
+    :raises NameError: when Python cannot evaluate the lazily evaluated
+        default, constraints or bound of a PEP 695 / 696 type parameter; the
+        callers treat the type variable as opaque (see ``_resolve``)
     """
     try:
         has_default = type_var.has_default()
@@ -665,21 +681,31 @@ def _resolve(annotation: Any, field: _Field) -> Any:
     The wrappers are ``Annotated``, PEP 695 aliases, type variables and
     ``NewType``; an alias is pushed on ``field.ns_resolver`` while what it
     stands for is looked at, as Pydantic does.
+
+    A wrapper whose lazily evaluated value does not resolve (``NameError``) is
+    where the resolution stops, the wrapper returned as it is. This is the rule
+    of ``_evaluated`` applied to Python's lazy evaluation: Pydantic completed
+    the model, so it did not evaluate that value either -- the wrapper sits
+    where Pydantic generates no schema (``Callable[..., X]``, the arguments of
+    an opaque type) -- and the check treats it as an opaque type.
     """
     seen: list[Any] = []  # compared by equality; ``type A = A`` would otherwise loop forever
     with contextlib.ExitStack() as pushed:
         while (annotation := _evaluated(annotation, field)) not in seen:
             seen.append(annotation)
-            if get_origin(annotation) is typing.Annotated:
-                annotation = get_args(annotation)[0]
-            elif (alias := _alias_of(annotation)) is not None:
-                pushed.enter_context(field.ns_resolver.push(alias))
-                annotation = _expand_alias(annotation, alias, field)
-            elif isinstance(annotation, typing_extensions.TypeVar) and (target := _type_var_target(annotation, field)) is not None:
-                annotation = target
-            elif isinstance(annotation, typing.NewType):
-                annotation = annotation.__supertype__
-            else:
+            try:
+                if get_origin(annotation) is typing.Annotated:
+                    annotation = get_args(annotation)[0]
+                elif (alias := _alias_of(annotation)) is not None:
+                    pushed.enter_context(field.ns_resolver.push(alias))
+                    annotation = _expand_alias(annotation, alias, field)
+                elif isinstance(annotation, typing_extensions.TypeVar) and (target := _type_var_target(annotation, field)) is not None:
+                    annotation = target
+                elif isinstance(annotation, typing.NewType):
+                    annotation = annotation.__supertype__
+                else:
+                    break
+            except NameError:
                 break
     return annotation
 
@@ -773,7 +799,10 @@ def _union_level_constraints(
     if alias is not None:
         found: list[tuple[Any, list[str]]] = []
         with field.ns_resolver.push(alias):
-            value = _expand_alias(annotation, alias, field)
+            try:
+                value = _expand_alias(annotation, alias, field)
+            except NameError:
+                return []  # opaque, as in ``_resolve``
             names = _known_constraints(metadata)
             value_origin = get_origin(_resolve(value, field))
             # Checked on every occurrence, the back edge of a recursive alias
@@ -790,7 +819,10 @@ def _union_level_constraints(
                 found.extend(_union_level_constraints(value, field, (), (*expanding, annotation)))
         return found
     if isinstance(annotation, typing_extensions.TypeVar):
-        target = _type_var_target(annotation, field)
+        try:
+            target = _type_var_target(annotation, field)
+        except NameError:
+            return []  # opaque, as in ``_resolve``
         return [] if target is None else _union_level_constraints(target, field, metadata, expanding)
     if isinstance(annotation, typing.NewType):
         # Pydantic validates a ``NewType`` inline as its supertype.
