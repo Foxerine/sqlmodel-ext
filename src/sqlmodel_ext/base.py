@@ -1187,7 +1187,7 @@ def _mentioned_refs(schemas: Iterable[pydantic_core_schema.CoreSchema]) -> set[s
             for key in ('ref', 'schema_ref'):
                 if isinstance(name := value.get(key), str):
                     refs.add(name)
-            pending.extend(value.values())
+            pending.extend(item for key, item in value.items() if key != 'metadata')  # free-form, not a schema
         elif isinstance(value, (list, tuple)):
             pending.extend(value)
     return refs
