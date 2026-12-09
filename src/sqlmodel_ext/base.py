@@ -1132,8 +1132,12 @@ with warnings.catch_warnings():
             copied = self._copied(schema)
             if schema['type'] == 'definition-ref' and copied['type'] == 'definition-ref':
                 self._observe(schema)
-                if (meaning := self._meaning(schema)) is not None:
-                    self._meanings[id(copied)] = meaning._replace(reference=copied)
+                if (meaning := self._meaning(schema)) is not None and (target := self._definition(schema)) is not None:
+                    # As obtained: the definition then, kept should it be replaced or changed in place afterwards.
+                    # What the hook's schema still hands on to a reference is judged at that reference
+                    # (``_stands_for_union``).
+                    validated = target if meaning.validated is not None else self._copied(target)
+                    self._meanings[id(copied)] = meaning._replace(reference=copied, validated=validated)
             if copied['type'] in _VALUE_WRAPPER_TYPES and 'schema' in copied and (inner := copied.get('schema')) is not None:
                 copied['schema'] = self._frozen(inner)
             if copied['type'] == 'chain':
@@ -1303,6 +1307,21 @@ with warnings.catch_warnings():
                     for made_from in derivation.made_from
                 ):
                     return True
+                # What the hook obtained is judged as obtained. A reference its schema still hands the value on to
+                # (``after(f, handler(source))``) is validated with the definition under it once the field is
+                # complete, which a schema given the same ``ref`` in another place may have replaced since.
+                for node in _value_schemas(schema):
+                    if (
+                        node is not schema
+                        and node['type'] == 'definition-ref'
+                        and (ref := node['schema_ref']) not in followed
+                        and (target := self._definition(node)) is not None
+                        and self._stands_for_union(
+                            *(self._non_null_part(target, followed | {ref}) if non_null else (target, followed | {ref})),
+                            schemas_only=True,
+                        )
+                    ):
+                        return True
                 # Made out of no union, but a hook's schema may be one itself: a reference to a definition it gave a
                 # ``ref`` (``nullable_schema(handler(source), ref=...)``), or a wrapper returning one's result.
             if schema['type'] == 'definition-ref':
