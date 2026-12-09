@@ -513,6 +513,7 @@ if _missing_methods := [name for name in _GENERATE_SCHEMA_METHODS if not callabl
         + "which this pydantic version does not have; install a sqlmodel-ext release that supports it."
     )
 
+
 def _schema_chain(schema: pydantic_core_schema.CoreSchema) -> Iterator[pydantic_core_schema.CoreSchema]:
     """``schema`` and the schemas it wraps through ``'schema'`` (``nullable``, ``default``, ``function-before`` / ``-after`` / ``-wrap``, ...), outermost first."""
     node: pydantic_core_schema.CoreSchema | None = schema
@@ -521,13 +522,25 @@ def _schema_chain(schema: pydantic_core_schema.CoreSchema) -> Iterator[pydantic_
         node = node.get('schema') if 'schema' in node else None
 
 
+class _Declared(NamedTuple):
+    """The type a schema hook was handed, with what Pydantic generated it in -- for when the hook obtained no schema."""
+
+    annotation: Any
+    model: type | None
+    """The innermost model, dataclass or ``TypedDict`` being generated (Pydantic's model-type stack)."""
+    field_name: str | None
+    config_wrapper: ConfigWrapper
+
+
 class _Derivation(NamedTuple):
     """A schema Pydantic made out of other schemas -- a validator wrapping its inner schema, a constraint check wrapping its subject."""
 
     schema: pydantic_core_schema.CoreSchema
     made_from: tuple[pydantic_core_schema.CoreSchema, ...]
-    declared: Any
-    """The type the hook was handed; judged instead (``_ConstraintRecorder._generates_union``) when ``made_from`` is empty."""
+    non_null: bool
+    """Made out of the non-``None`` part of ``made_from`` (or of ``declared``): a hook's schema below its own outer ``nullable``."""
+    declared: _Declared | None
+    """Judged instead (``_ConstraintRecorder._generates_union``) when the hook obtained no schema, so ``made_from`` is empty."""
 
 
 class _TracedHandler(CallbackGetCoreSchemaHandler):
@@ -622,14 +635,16 @@ with warnings.catch_warnings():
           is looked through;
         - a schema made out of one that stands for a union: a validator or
           custom type wrapping it (``_get_wrapped_inner_schema``; every schema
-          the hook obtains through its handler for its declared type counts,
-          and below an outer ``nullable`` each wrapper still wrapping it or
-          another union, as in ``nullable(before(handler(source)))``), or the
-          check of a constraint applied before. A hook that builds its schema
-          without obtaining one (``PlainValidator`` when Pydantic cannot
-          generate the declared type) is judged, once a constraint is applied
-          to it, by the declared type generated with arbitrary types allowed
-          (``_generates_union``).
+          the hook obtains through its handler for its declared type counts),
+          or the check of a constraint applied before. When the hook's schema
+          is a ``nullable``, Pydantic applies the constraint to the schema
+          inside it, which is made out of what the hook obtained if it wraps
+          that whole (``nullable(before(handler(source)))``), and otherwise
+          out of its non-``None`` part (a copy, a rebuilt schema). A hook that
+          builds its schema without obtaining one (``PlainValidator`` when
+          Pydantic cannot generate the declared type) is judged, once a
+          constraint is applied to it, by the declared type generated with
+          arbitrary types allowed (``_generates_union``).
 
         ``nullable`` itself is not reported: Pydantic applies the constraint to
         the inner schema instead and calls ``_apply_single_annotation`` again
@@ -659,9 +674,8 @@ with warnings.catch_warnings():
             self._applications: list[_ConstraintApplication] = []
             self._derivations: dict[int, _Derivation] = {}
             self._sources: list[Any] = []
-            self._made_with: tuple[ConfigWrapper, NsResolver | None, Mapping[typing.TypeVar, Any] | None] = (
-                config_wrapper, ns_resolver, typevars_map,
-            )
+            self._declared_unions: dict[int, bool] = {}
+            """``_generates_union`` results by the derivation's schema, so that each is generated once."""
             self._probing: bool = False
             """Set on the generator ``_generates_union`` makes, which does not probe in turn."""
 
@@ -693,16 +707,16 @@ with warnings.catch_warnings():
             generated; no validator or serializer is built and no plugin is called.
             """
             recorder = cls(ConfigWrapper(model.model_config, check=False), ns_resolver, get_model_typevars_map(model))
+            found: list[tuple[Any, list[str]]] = []
             with recorder.model_type_stack.push(model):
                 _ = recorder._common_field_schema(name, field_info, model.__pydantic_decorators__)
-            found: list[tuple[Any, list[str]]] = []
-            for application in recorder._applications:
-                if not recorder._stands_for_union(application.schema, frozenset()):
-                    continue
-                if found and found[-1][0] is application.source:
-                    found[-1][1].extend(constraint for constraint in application.constraints if constraint not in found[-1][1])
-                else:
-                    found.append((application.source, list(application.constraints)))
+                for application in recorder._applications:
+                    if not recorder._stands_for_union(application.schema, frozenset()):
+                        continue
+                    if found and found[-1][0] is application.source:
+                        found[-1][1].extend(constraint for constraint in application.constraints if constraint not in found[-1][1])
+                    else:
+                        found.append((application.source, list(application.constraints)))
             return [(source, sorted(names)) for source, names in found]
 
         @typing.override
@@ -739,7 +753,7 @@ with warnings.catch_warnings():
             # ``False``: Pydantic has emitted these warnings when it generated the field.
             result = super()._apply_single_annotation(schema, metadata, False)
             if result is not schema and result['type'] not in _UNION_SCHEMA_TYPES:
-                self._derivations[id(result)] = _Derivation(result, (schema,), declared=None)
+                self._derivations[id(result)] = _Derivation(result, (schema,), non_null=False, declared=None)
             return result
 
         @typing.override
@@ -763,77 +777,109 @@ with warnings.catch_warnings():
 
             def recorded(source: Any) -> pydantic_core_schema.CoreSchema:
                 schema = wrapped(source)
-                obtained = [*traced.inner, *(made for of_type, made in traced.generated if of_type == source)]
-                derivation_of = _Derivation(schema, tuple(obtained), declared=source)
-                # The hook's own schema is made out of what it obtained. Below an outer ``nullable`` -- where
-                # Pydantic moves a constraint to -- so is each wrapper that still wraps what it obtained or
-                # another union (``nullable(before(handler(source)))``, the same with a deep copy of it); a
-                # schema that wraps neither (``nullable(int_schema())``, a deep copy of ``nullable(int)``) is
-                # judged by its own type. The walk stops at the obtained schemas' own chains: a shallow copy
-                # (``handler(source).copy()``) shares them.
+                obtained = tuple([*traced.inner, *(made for of_type, made in traced.generated if of_type == source)])
+                declared = None if obtained else _Declared(
+                    source, self.model_type_stack.get(), self.field_name_stack.get(), self._config_wrapper,
+                )
+                # Pydantic applies a constraint to the hook's schema, or through its outer ``nullable`` wrappers to
+                # the schema inside them. That one is made out of what the hook obtained when it wraps it whole
+                # (``nullable(before(handler(source)))``), and otherwise out of its non-``None`` part
+                # (``deepcopy(handler(source))``, ``nullable(int_schema())``). A schema on the obtained ones' own
+                # chains is theirs, not the hook's (``handler(source).copy()`` shares them).
                 theirs = {id(node) for made in obtained for node in _schema_chain(made)}
-                for depth, node in enumerate(_schema_chain(schema)):
+                below_nullable = False
+                for node in _schema_chain(schema):
                     if id(node) in theirs:
                         break
-                    if node['type'] not in _UNION_SCHEMA_TYPES and (
-                        depth == 0 or any(
-                            id(below) in theirs or (below is not node and below['type'] in _UNION_SCHEMA_TYPES)
-                            for below in _schema_chain(node)
+                    if node['type'] == 'nullable':
+                        below_nullable = True
+                        continue
+                    if node['type'] not in _UNION_SCHEMA_TYPES:
+                        wraps_obtained = any(below is made for below in _schema_chain(node) for made in obtained)
+                        self._derivations[id(node)] = _Derivation(
+                            node, obtained, non_null=below_nullable and not wraps_obtained, declared=declared,
                         )
-                    ):
-                        self._derivations[id(node)] = derivation_of._replace(schema=node)
+                    break
                 return schema
 
             return CallbackGetCoreSchemaHandler(recorded, self)
 
-        def _generates_union(self, declared: Any) -> bool:
+        def _generates_union(self, declared: _Declared, non_null: bool) -> bool:
             """
-            Whether Pydantic generates ``declared`` as a union once any type it cannot generate is allowed as an instance check.
+            Whether Pydantic generates the declared type (its non-``None`` part if ``non_null``) as a union, any type it cannot generate allowed as an instance check.
 
             For a hook that obtained no schema -- ``PlainValidator`` when
             Pydantic cannot generate a member of the declared type
             (``type N = Opaque | None``) -- so nothing is left to judge by. Asked
-            only when a constraint is applied to that hook's schema. The
-            declared type is generated again by this same generator in the
-            same context, only with ``arbitrary_types_allowed``: Pydantic itself
-            looks through ``Annotated``, ``Final``, type aliases (with their
-            arguments), type variables and ``NewType``.
+            only when a constraint is applied to that hook's schema, once the
+            field's schema is complete. The declared type is generated again by
+            a generator of this class in the context the hook was handed it --
+            the config, model, field name and namespace -- only with
+            ``arbitrary_types_allowed``: Pydantic itself looks through
+            ``Annotated``, ``Final``, type aliases (with their arguments), type
+            variables and ``NewType``. The namespace is that of the innermost
+            model, dataclass or ``TypedDict`` (pushed again unless it is the
+            field's own model): Pydantic's namespace depends only on the outermost
+            and the innermost type it is generating.
 
             Such a probe never probes in turn: a hook inside it that obtains no
             schema either -- a recursive alias reaching the same hook again --
             and a declared type that still cannot be generated are judged by
             whether the type is written as a union itself.
             """
-            config_wrapper, ns_resolver, typevars_map = self._made_with
             if not self._probing:
                 probe = type(self)(
-                    ConfigWrapper({**config_wrapper.config_dict, 'arbitrary_types_allowed': True}, check=False),
-                    ns_resolver,
-                    typevars_map,
+                    ConfigWrapper({**declared.config_wrapper.config_dict, 'arbitrary_types_allowed': True}, check=False),
+                    self._ns_resolver,
+                    self._typevars_map,
                 )
                 probe._probing = True
-                model, field_name = self.model_type_stack.get(), self.field_name_stack.get()
                 with contextlib.ExitStack() as pushed:
-                    if model is not None:
-                        pushed.enter_context(probe.model_type_stack.push(model))
-                    if field_name is not None:
-                        pushed.enter_context(probe.field_name_stack.push(field_name))
+                    if declared.model is not None:
+                        pushed.enter_context(probe.model_type_stack.push(declared.model))
+                        if declared.model is not self.model_type_stack.get():
+                            pushed.enter_context(self._ns_resolver.push(declared.model))
+                    if declared.field_name is not None:
+                        pushed.enter_context(probe.field_name_stack.push(declared.field_name))
                     try:
-                        schema = probe.generate_schema(declared)
+                        schema = probe.generate_schema(declared.annotation)
                     except Exception:  # still cannot be generated, whatever Pydantic or a hook raised
                         schema = None
                 if schema is not None:
-                    return probe._stands_for_union(schema, frozenset())
-            origin = get_origin(declared)
-            return origin is types.UnionType or origin is TYPING_UNION
+                    return probe._stands_for_union(probe._non_null_part(schema, frozenset()) if non_null else schema, frozenset())
+            origin = get_origin(declared.annotation)
+            if origin is not types.UnionType and origin is not TYPING_UNION:
+                return False
+            return not non_null or len([arg for arg in get_args(declared.annotation) if arg is not types.NoneType]) > 1
+
+        def _non_null_part(
+                self,
+                schema: pydantic_core_schema.CoreSchema,
+                followed: frozenset[str],
+        ) -> pydantic_core_schema.CoreSchema:
+            """``schema`` without its outer ``nullable`` wrappers, looking through references to definitions; ``followed``: the references already followed."""
+            if schema['type'] == 'nullable':
+                return self._non_null_part(schema['schema'], followed)
+            if (
+                schema['type'] == 'definition-ref'
+                and (ref := schema['schema_ref']) not in followed
+                and (target := self.defs.get_schema_from_ref(ref)) is not None
+            ):
+                return self._non_null_part(target, followed | {ref})
+            return schema
 
         def _stands_for_union(self, schema: pydantic_core_schema.CoreSchema, followed: frozenset[str]) -> bool:
             """Whether ``schema`` stands for a union (see the class docstring); ``followed``: the references already followed."""
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
-                if not derivation.made_from:
-                    return self._generates_union(derivation.declared)
-                return any(self._stands_for_union(made_from, followed) for made_from in derivation.made_from)
+                if derivation.declared is not None:
+                    if id(schema) not in self._declared_unions:
+                        self._declared_unions[id(schema)] = self._generates_union(derivation.declared, derivation.non_null)
+                    return self._declared_unions[id(schema)]
+                return any(
+                    self._stands_for_union(self._non_null_part(made_from, frozenset()) if derivation.non_null else made_from, followed)
+                    for made_from in derivation.made_from
+                )
             if schema['type'] == 'definition-ref':
                 ref = schema['schema_ref']
                 target = self.defs.get_schema_from_ref(ref)
