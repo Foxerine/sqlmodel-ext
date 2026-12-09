@@ -6416,5 +6416,127 @@ def test_final15_r4_obtained_refs_edge_and_container_guards() -> None:
     assert _SMListRaw.model_validate({'x': '42'}).x == 42
 
 
+type _Final15R5L1 = Annotated[int, _Final15R4MakeIntRef('f15-r5-l3'), AfterValidator(lambda v: v)]
+type _Final15R5L2 = Annotated[_Final15R5L1, AfterValidator(lambda v: v)]
+type _Final15R5L3 = _Final15R5L2
+
+
+def test_final15_r5_schemas_only_nested_alias_and_chained_refs_guards() -> None:
+    """R5 guards: schemas_only skips made_from while still following obtained live refs across multi-layer aliases and chained replacements."""
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    class _WrapObtainedIntoRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(lambda v: v, handler(source), ref=self._ref)
+
+    class _ParseRawSizeIntoRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: int(v), handler.generate_schema(_Final15RawSize), ref=self._ref,
+            )
+
+    # 1a. Replaced def keeps live ref from its own obtained union -> crashes -> rejected
+    class _BM1a(BaseModel):
+        x: tuple[
+            Annotated[int, _Final15R4MakeIntRef('f15-r5-1a'), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[_Final15RawSize, _WrapObtainedIntoRef('f15-r5-1a')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BM1a.model_validate({'x': ('abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SM1a\.x attaches the constraint'):
+        class _SM1a(SQLModelBase):
+            x: tuple[
+                Annotated[int, _Final15R4MakeIntRef('f15-r5-1a'), AfterValidator(lambda v: v), Field(ge=1)],
+                Annotated[_Final15RawSize, _WrapObtainedIntoRef('f15-r5-1a')],
+            ]
+
+    # 1b. Replaced def parses self-generated union alias to int -> valid -> allowed
+    class _BM1b(BaseModel):
+        x: tuple[
+            Annotated[int, _Final15R4MakeIntRef('f15-r5-1b'), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _ParseRawSizeIntoRef('f15-r5-1b')],
+        ]
+
+    assert _BM1b.model_validate({'x': ('42', '42')}).x == (42, 42)
+
+    class _SM1b(SQLModelBase):
+        x: tuple[
+            Annotated[int, _Final15R4MakeIntRef('f15-r5-1b'), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _ParseRawSizeIntoRef('f15-r5-1b')],
+        ]
+
+    assert _SM1b.model_validate({'x': ('42', '42')}).x == (42, 42)
+
+    # 2. 3-level nested aliases over fixed ref -> crashes when overwritten to union -> rejected
+    class _BM2(BaseModel):
+        x: tuple[Annotated[_Final15R5L3, Field(ge=1)], Annotated[int, _MakeUnionRef('f15-r5-l3')]]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BM2.model_validate({'x': ('abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SM2\.x attaches the constraint'):
+        class _SM2(SQLModelBase):
+            x: tuple[Annotated[_Final15R5L3, Field(ge=1)], Annotated[int, _MakeUnionRef('f15-r5-l3')]]
+
+    # 3a. Chained replaced refs: r_a -> after(r_b), r_b -> union -> crashes -> rejected
+    class _BM3a(BaseModel):
+        x: tuple[
+            Annotated[int, _Final15R4MakeIntRef('f15-r5-a'), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _Final15R4MakeIntRef('f15-r5-b'), _WrapObtainedIntoRef('f15-r5-a')],
+            Annotated[int, _MakeUnionRef('f15-r5-b')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BM3a.model_validate({'x': ('abc', 'abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SM3a\.x attaches the constraint'):
+        class _SM3a(SQLModelBase):
+            x: tuple[
+                Annotated[int, _Final15R4MakeIntRef('f15-r5-a'), AfterValidator(lambda v: v), Field(ge=1)],
+                Annotated[int, _Final15R4MakeIntRef('f15-r5-b'), _WrapObtainedIntoRef('f15-r5-a')],
+                Annotated[int, _MakeUnionRef('f15-r5-b')],
+            ]
+
+    # 3b. Chained replaced refs: r_a2 -> after(r_b2), r_b2 -> int_schema(from union) -> valid -> allowed
+    class _BM3b(BaseModel):
+        x: tuple[
+            Annotated[int, _Final15R4MakeIntRef('f15-r5-a2'), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _Final15R4MakeIntRef('f15-r5-b2'), _WrapObtainedIntoRef('f15-r5-a2')],
+            Annotated[_Final15RawSize, _Final15R4MakeIntRef('f15-r5-b2')],
+        ]
+
+    assert _BM3b.model_validate({'x': (5, 5, 5)}).x == (5, 5, 5)
+
+    class _SM3b(SQLModelBase):
+        x: tuple[
+            Annotated[int, _Final15R4MakeIntRef('f15-r5-a2'), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _Final15R4MakeIntRef('f15-r5-b2'), _WrapObtainedIntoRef('f15-r5-a2')],
+            Annotated[_Final15RawSize, _Final15R4MakeIntRef('f15-r5-b2')],
+        ]
+
+    assert _SM3b.model_validate({'x': (5, 5, 5)}).x == (5, 5, 5)
+
+
+
 
 
