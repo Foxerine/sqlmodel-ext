@@ -5,6 +5,7 @@ Covers P1-P10 of ``SQLModelBase.__pydantic_on_complete__`` and
 ``_union_level_constraints``, R1 fixes (B1/B3/B4/NB1), R2 fixes
 (R2-B1..R2-B3/R2-NB1), and the pre-existing B2 STI queue regression marker.
 """
+import json
 import sys
 import types
 import typing
@@ -17,12 +18,15 @@ import pytest
 from pydantic import (
     AfterValidator,
     AllowInfNan,
+    BaseModel,
     BeforeValidator,
     Discriminator,
     GetCoreSchemaHandler,
+    Json,
     PlainSerializer,
     PlainValidator,
     SerializeAsAny,
+    SkipValidation,
     StringConstraints,
     Tag,
     ValidationError,
@@ -116,6 +120,14 @@ class _Pair4RebuildA2(SQLModelBase):
 
 class _Pair4RebuildB2(SQLModelBase):
     a: Annotated[list[_Pair4RebuildA2] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None
+
+
+type _Final3StrUnionAlias = 'bool | int'
+type _Final3StrUnsetAlias = 'Unset'
+
+
+class _Final3AutoRebuildModel(SQLModelBase):
+    x: Annotated[list['_Final3AutoLocalTarget'] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None  # pyright: ignore[reportUndefinedVariable]
 
 
 # ==================== P1: multi-member unions ====================
@@ -1277,3 +1289,172 @@ def test_model_rebuild_paths_return_values_and_contextvar_isolation() -> None:
     assert _OuterTrigger.model_rebuild(
         _types_namespace={'_OuterWait': _OuterWait, '_ModuleMyStr': _IncompatibleArbitrary}
     ) is True
+
+
+# ==================== Final-review 3: supplemental coverage & B1/B2/B3 repros ====================
+
+
+def test_final3_supplemental_coverage() -> None:
+    """Supplemental coverage: SkipValidation/Json/default-hook on T | None, auto-rebuild, plain SQLModel base, table validator+MinLen, partial+Tag."""
+    class _DefaultHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.with_default_schema(handler(source), default=None)
+
+    with pytest.raises(TypeError):
+        class _BadSkipValidation(SQLModelBase):
+            x: Annotated[SkipValidation[int | None], Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadJsonNullable(SQLModelBase):
+            x: Annotated[Json[int | None], Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadDefaultHook(SQLModelBase):
+            x: Annotated[int | None, _DefaultHook(), Field(ge=1)] = None
+
+    # Auto-rebuild via model_validate_json from local scope preserves _parent_namespace_depth
+    def _run_auto_rebuild() -> None:
+        class _Final3AutoLocalTarget(SQLModelBase):
+            v: int = 1
+
+        inst = _Final3AutoRebuildModel.model_validate_json(json.dumps({'x': None}))
+        assert inst.x is None
+
+    _run_auto_rebuild()
+
+    # Inheriting an offending field from a plain SQLModel base is rejected
+    class _PlainBadBase(SQLModel):
+        x: Annotated[bool | int, Field(ge=10)]
+
+    with pytest.raises(TypeError):
+        class _ChildOfPlainBad(_PlainBadBase, SQLModelBase):
+            pass
+
+    # Table class with BeforeValidator + non-SQLModel constraint (at.MinLen / PydanticField) is rejected
+    with pytest.raises(TypeError):
+        class _BadTableAtMinLen(SQLModelBase, UUIDTableBaseMixin, table=True):
+            __tablename__ = 'uc_f3_bad_table_at_minlen'
+            x: Annotated[str | None, BeforeValidator(lambda v: v), at.MinLen(1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadTablePydanticField(SQLModelBase, UUIDTableBaseMixin, table=True):
+            __tablename__ = 'uc_f3_bad_table_pyd_field'
+            x: Annotated[str | None, BeforeValidator(lambda v: v), PydanticField(min_length=1)] = None
+
+    # partial=True derived from base with Tag / SerializeAsAny on T | None stays allowed
+    class _TagAndSerBase(SQLModelBase):
+        tagged: Annotated[
+            Annotated[int | None, Tag('int'), Field(ge=1)]
+            | Annotated[str, Tag('str')],
+            Discriminator(lambda v: 'str' if isinstance(v, str) else 'int'),
+        ] = None
+        items: Annotated[SerializeAsAny[list[int] | None], Field(max_length=3)] = None
+
+    class _TagAndSerPatch(_TagAndSerBase, partial=True):
+        pass
+
+    assert _TagAndSerPatch().tagged is Unset
+    assert _TagAndSerPatch(tagged=None, items=None).tagged is None
+    assert _TagAndSerPatch(tagged=5, items=[1, 2]).tagged == 5
+
+
+def test_final3_b1_failed_on_complete_does_not_leave_model_complete() -> None:
+    """B1: a defer_build or forward-ref model that fails __pydantic_on_complete__ must stay incomplete and reject subsequent uses."""
+    class _DeferredBad(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, Field(ge=10)]
+
+    with pytest.raises(TypeError):
+        _DeferredBad(x=15)
+    assert _DeferredBad.__pydantic_complete__ is False
+    with pytest.raises(TypeError):
+        _DeferredBad(x=15)
+    with pytest.raises(TypeError):
+        _DeferredBad.model_json_schema()
+
+    class _FwdBad(SQLModelBase):
+        x: 'Annotated[_FwdBadL | _FwdBadR, Field(ge=10)]'  # pyright: ignore[reportUndefinedVariable]
+
+    class _FwdBadL(SQLModelBase):
+        v: int = 1
+
+    class _FwdBadR(SQLModelBase):
+        v: int = 2
+
+    ns: dict[str, Any] = {'_FwdBadL': _FwdBadL, '_FwdBadR': _FwdBadR, 'Annotated': Annotated, 'Field': Field}
+    with pytest.raises(TypeError):
+        _FwdBad.model_rebuild(_types_namespace=ns)
+    assert _FwdBad.__pydantic_complete__ is False
+    with pytest.raises(TypeError):
+        _FwdBad.model_rebuild(_types_namespace=ns)
+    with pytest.raises(TypeError):
+        _FwdBad.model_rebuild(force=True, _types_namespace=ns)
+
+    class _DeferredChild(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, Field(ge=10)]
+
+    class _OuterHoldingDeferred(BaseModel):
+        child: _DeferredChild
+
+    with pytest.raises(TypeError):
+        _OuterHoldingDeferred(child={'x': 15})
+    with pytest.raises(TypeError):
+        _OuterHoldingDeferred(child={'x': 15})
+
+
+def test_final3_b2_wrapping_field_info_subclass_on_nullable_rejected() -> None:
+    """B2: a FieldInfo subclass with __get_pydantic_core_schema__ that wraps nullable(T) must not be stripped by _stays_nullable."""
+    class _WrappingFieldInfo(SQLModelFieldInfo):
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(lambda v: v, handler(source))
+
+    with pytest.raises(TypeError):
+        class _BadWrappingFieldInfo(SQLModelBase):
+            xs: list[Annotated[int | None, _WrappingFieldInfo(), Field(ge=1)]] = []
+
+
+def test_final3_b3_string_forward_ref_in_typevar_and_type_alias() -> None:
+    """B3: string ForwardRefs inside TypeVar bound/constraints/default and TypeAliasType must be resolved before union checks."""
+    TVStrUnion = TypeVar('TVStrUnion', bound='bool | int')
+    with pytest.raises(TypeError):
+        class _BadTVStrUnion(SQLModelBase):
+            x: Annotated[TVStrUnion, Field(ge=10)]
+
+    TVStrUnset = TypeVar('TVStrUnset', bound='Unset | int')
+    with pytest.raises(TypeError):
+        class _BadTVStrUnset(SQLModelBase):
+            x: Annotated[TVStrUnset, Field(ge=1)] = Unset
+
+    TVStrNullable = TypeVar('TVStrNullable', bound='int | None')
+    with pytest.raises(TypeError):
+        class _BadTVStrNullableVal(SQLModelBase):
+            x: Annotated[TVStrNullable, BeforeValidator(lambda v: v), Field(ge=1)] = None
+
+    TVStrOnlyUnset = TypeVar('TVStrOnlyUnset', bound='Unset')
+    with pytest.raises(TypeError):
+        class _BadTVStrOnlyUnsetNullable(SQLModelBase):
+            x: Annotated[TVStrOnlyUnset | None, Field(ge=1)] = Unset
+
+    TVStrNullableConstraints = TypeVar('TVStrNullableConstraints', 'int', 'None')
+
+    class _GoodTVStrNullableConstraints(SQLModelBase):
+        x: Annotated[TVStrNullableConstraints, Field(ge=1)] = None
+
+    assert _GoodTVStrNullableConstraints(x=None).x is None
+    assert _GoodTVStrNullableConstraints(x=3).x == 3
+
+    with pytest.raises(TypeError):
+        class _BadStrUnionAlias(SQLModelBase):
+            x: Annotated[_Final3StrUnionAlias, Field(ge=10)]
+
+    with pytest.raises(TypeError):
+        class _BadStrUnsetAlias(SQLModelBase):
+            x: Annotated[_Final3StrUnsetAlias | None, Field(ge=1)] = Unset
+
+    if sys.version_info >= (3, 13):
+        TVStrDefaultUnion = TypeVar('TVStrDefaultUnion', default='bool | int')
+        with pytest.raises(TypeError):
+            class _BadTVStrDefaultUnion(SQLModelBase):
+                x: Annotated[TVStrDefaultUnion, Field(ge=10)]
+
