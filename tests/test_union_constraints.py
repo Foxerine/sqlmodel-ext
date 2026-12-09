@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import Annotated, Any, Generic, Literal, Self, TypeVar, Union
 
 import annotated_types as at
+import pydantic
 import pytest
 import typing_extensions as te
 from pydantic import (
@@ -26,10 +27,13 @@ from pydantic import (
     Json,
     PlainSerializer,
     PlainValidator,
+    PydanticUndefinedAnnotation,
     SerializeAsAny,
     SkipValidation,
+    Strict,
     StringConstraints,
     Tag,
+    TypeAdapter,
     ValidationError,
     WithJsonSchema,
     WrapSerializer,
@@ -140,6 +144,23 @@ _Pair5TEStrUnion = te.TypeAliasType('_Pair5TEStrUnion', 'bool | int')
 _Pair5TEGenericUnion = te.TypeAliasType('_Pair5TEGenericUnion', _Pair5TET | bool, type_params=(_Pair5TET,))
 _Pair5TEGenericConstrained = te.TypeAliasType('_Pair5TEGenericConstrained', Annotated[_Pair5TET, Field(ge=10)], type_params=(_Pair5TET,))
 _Pair5TERec = te.TypeAliasType('_Pair5TERec', 'int | list[_Pair5TERec]')
+type _Final4WithP[T, **P] = tuple[Callable[P, None], Annotated[T, Field(ge=10)]]
+type _Final4WithPFirst[**P, T] = tuple[Callable[P, None], Annotated[T, Field(ge=10)]]
+type _Final4WithTs[T, *Ts] = tuple[Annotated[T, Field(ge=10)], *Ts]
+type _Final4WithTsUnused[T, *Ts] = tuple[Callable[[*Ts], None], Annotated[T, Field(ge=10)]]
+_Final4T1 = te.TypeVar('_Final4T1')
+_Final4UInt = te.TypeVar('_Final4UInt', default=int)
+_Final4UNone = te.TypeVar('_Final4UNone', default=None)
+_Final4CollapseInt = te.TypeAliasType(
+    '_Final4CollapseInt', Annotated[_Final4T1 | _Final4UInt, Field(ge=10)], type_params=(_Final4T1, _Final4UInt),
+)
+_Final4CollapseNone = te.TypeAliasType(
+    '_Final4CollapseNone', Annotated[_Final4T1 | _Final4UNone, Field(ge=10)], type_params=(_Final4T1, _Final4UNone),
+)
+_Final4TEBareTV = te.TypeVar('_Final4TEBareTV', default=bool | int)
+_Final4TEBareDefaultAlias = te.TypeAliasType(
+    '_Final4TEBareDefaultAlias', Annotated[_Final4TEBareTV, Field(ge=10)], type_params=(_Final4TEBareTV,),
+)
 
 
 class _Final3AutoRebuildModel(SQLModelBase):
@@ -1666,5 +1687,157 @@ def test_pair5_b1_unevaluated_forward_ref_in_callable_and_opaque_generic_typevar
 
     assert _GoodPartialUnions.__pydantic_complete__ is True
     assert _GoodPartialUnions(a=lambda: 1, b=lambda: None, c=lambda: 2).a() == 1
+
+
+# ==================== Final-review 4: supplemental coverage & B1/B2 repros ====================
+
+
+def test_final4_supplemental_coverage() -> None:
+    """Supplemental coverage: TypeAdapter on rejected defer_build, model_rebuild depth=0 & ContextVar reset, unevaluated TypeVarTuple in Callable, table BeforeValidator|None, Strict/coerce_numbers_to_str, local-name TE alias."""
+    # 1. TypeAdapter on a rejected defer_build model still triggers rejection
+    class _DefBadTA(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, Field(ge=10)]
+
+    with pytest.raises(TypeError):
+        _DefBadTA(x=15)
+    with pytest.raises(TypeError):
+        TypeAdapter(_DefBadTA).validate_python({'x': 15})
+
+    # 2. model_rebuild(_parent_namespace_depth=0) does not read caller locals, and a failing rebuild resets ContextVar
+    class _DepthZeroModel(SQLModelBase):
+        x: '_DepthZeroLocal | None' = None  # pyright: ignore[reportUndefinedVariable]
+
+    class _DepthZeroLocal(SQLModelBase):
+        v: int = 1
+
+    with pytest.raises(PydanticUndefinedAnnotation):
+        _DepthZeroModel.model_rebuild(_parent_namespace_depth=0)
+    assert _DepthZeroModel.model_rebuild() is True
+    assert _DepthZeroModel(x=_DepthZeroLocal(v=3)).x is not None
+
+    class _FailingRebuildModel(SQLModelBase):
+        x: 'Annotated[_DepthZeroLocal | bool, Field(ge=1)]'
+
+    with pytest.raises(TypeError):
+        _FailingRebuildModel.model_rebuild(_types_namespace={'_DepthZeroLocal': _DepthZeroLocal, 'Annotated': Annotated, 'Field': Field, '_ModuleMyStr': object})
+
+    class _AfterFailedRebuild(SQLModelBase):
+        x: Annotated[_StrBoundTV | None, PlainSerializer(str), Field(max_length=3)] = None
+
+    assert _AfterFailedRebuild(x=None).x is None
+
+    # 3. Unevaluated TypeVarTuple alias with >1 unpacked args inside Callable stays valid
+    class _GoodCallableTypeVarTuple(SQLModelBase):
+        cb: Callable[..., _Final4WithTs[int, str, float]]
+
+    assert _GoodCallableTypeVarTuple.__pydantic_complete__ is True
+
+    # 4. Table class: Annotated[str, BeforeValidator, Field(max_length=64)] | None preserves column length and accepts None
+    tbl_cls: type[SQLModelBase] | None = None
+    try:
+        class _GoodTableValOpt(SQLModelBase, UUIDTableBaseMixin, table=True):
+            __tablename__ = 'uc_f4_table_val_opt'
+            x: Annotated[str, BeforeValidator(lambda v: v.strip() if isinstance(v, str) else v), Field(max_length=64)] | None = None
+
+        tbl_cls = _GoodTableValOpt
+        assert tbl_cls.__table__.c['x'].type.length == 64  # pyright: ignore[reportAttributeAccessIssue]
+        assert tbl_cls.model_validate({'x': None}).x is None
+        assert tbl_cls.model_validate({'x': ' hi '}).x == 'hi'
+    finally:
+        if tbl_cls is not None and hasattr(tbl_cls, '__table__'):
+            SQLModel.metadata.remove(tbl_cls.__table__)  # pyright: ignore[reportAttributeAccessIssue]
+
+    # 5. Strict on Unset | int (Pydantic 2.12 raises RuntimeError first; 2.13+ pushes down so our check raises TypeError)
+    # and AllowInfNan / coerce_numbers_to_str behind BeforeValidator on T | None
+    pydantic_minor = tuple(int(part) for part in pydantic.__version__.split('.')[:2])
+    with pytest.raises(TypeError if pydantic_minor >= (2, 13) else RuntimeError):
+        class _BadStrictUnset(SQLModelBase):
+            x: Annotated[Unset | int, Strict()] = Unset
+
+    with pytest.raises(TypeError):
+        class _BadAllowInfNanAfterVal(SQLModelBase):
+            x: Annotated[float | None, BeforeValidator(lambda v: v), AllowInfNan(False)] = None
+
+    with pytest.raises(TypeError):
+        class _BadCoerceStrAfterVal(SQLModelBase):
+            x: Annotated[str | None, BeforeValidator(lambda v: v), PydanticField(coerce_numbers_to_str=True)] = None
+
+    # 6. typing_extensions.TypeAliasType with string referencing a type_param not in module globals
+    _local_tv = TypeVar('_Final4HiddenParam')
+    _hidden_te = te.TypeAliasType(
+        '_Final4HiddenTE', 'Annotated[_Final4HiddenParam | bool, Field(ge=10)]', type_params=(_local_tv,),
+    )
+    with pytest.raises(TypeError):
+        class _BadHiddenTE(SQLModelBase):
+            x: _hidden_te[int]
+
+
+def test_final4_b1_typing_extensions_typevar_default_on_py312() -> None:
+    """B1: _type_var_target must honor typing_extensions.TypeVar(..., default=...) on Python 3.12 (both FN and FP)."""
+    TUnionDef = te.TypeVar('TUnionDef', default=bool | int)
+    with pytest.raises(TypeError):
+        class _BadTEUnionDefault(SQLModelBase):
+            x: Annotated[TUnionDef, Field(ge=10)]
+
+    TStrUnionDef = te.TypeVar('TStrUnionDef', default='bool | int')
+    with pytest.raises(TypeError):
+        class _BadTEStrUnionDefault(SQLModelBase):
+            x: Annotated[TStrUnionDef, Field(ge=10)]
+
+    TUnsetDef = te.TypeVar('TUnsetDef', default=Unset)
+    with pytest.raises(TypeError):
+        class _BadTEUnsetDefault(SQLModelBase):
+            x: Annotated[TUnsetDef | None, Field(ge=1)] = Unset
+
+    # Default=int overrides constraints=(int, str) in Pydantic; must not false-positive on 3.12
+    TIntDefOverUnion = te.TypeVar('TIntDefOverUnion', int, str, default=int)
+
+    class _GoodTEIntDefault(SQLModelBase):
+        x: Annotated[TIntDefOverUnion, Field(ge=10)]
+
+    assert _GoodTEIntDefault(x=10).x == 10
+
+    # Unparameterized alias whose parameter has a typing_extensions union default
+    with pytest.raises(TypeError):
+        class _BadTEBareDefaultAlias(SQLModelBase):
+            x: _Final4TEBareDefaultAlias
+
+
+def test_final4_b2_generic_alias_with_paramspec_and_pep696_default_collapse() -> None:
+    """B2: _expand_alias must substitute TypeVars even alongside ParamSpec/TypeVarTuple and match Pydantic's PEP 696 default filling."""
+    # 1. Generic aliases mixing TypeVar with ParamSpec or TypeVarTuple
+    with pytest.raises(TypeError):
+        class _BadWithP(SQLModelBase):
+            x: _Final4WithP[bool | int, [int]]
+
+    with pytest.raises(TypeError):
+        class _BadWithPFirst(SQLModelBase):
+            x: _Final4WithPFirst[[int], bool | int]
+
+    with pytest.raises(TypeError):
+        class _BadWithTsUnused(SQLModelBase):
+            x: _Final4WithTsUnused[bool | int, str]
+
+    # 2. Omitted PEP 696 default collapsing T | U to int or int | None:
+    # Pydantic 2.13+ fills defaults via get_standard_typevars_map (standard non-union / nullable schema);
+    # Pydantic 2.12 does not fill them and crashes on None with bare TypeError.
+    pydantic_minor = tuple(int(part) for part in pydantic.__version__.split('.')[:2])
+    if pydantic_minor >= (2, 13):
+        class _GoodCollapseInt(SQLModelBase):
+            x: _Final4CollapseInt[int]
+
+        assert _GoodCollapseInt(x=10).x == 10
+
+        class _GoodCollapseNone(SQLModelBase):
+            x: _Final4CollapseNone[int] = None
+
+        assert _GoodCollapseNone(x=None).x is None
+        assert _GoodCollapseNone(x=12).x == 12
+    else:
+        with pytest.raises(TypeError):
+            class _BadCollapseNone212(SQLModelBase):
+                x: _Final4CollapseNone[int] = None
+
 
 
