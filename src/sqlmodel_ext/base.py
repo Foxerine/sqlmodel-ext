@@ -1307,14 +1307,23 @@ with warnings.catch_warnings():
                     for made_from in derivation.made_from
                 ):
                     return True
-                # What the hook obtained is judged as obtained. A reference its schema still hands the value on to
-                # (``after(f, handler(source))``) is validated with the definition under it once the field is
-                # complete, which a schema given the same ``ref`` in another place may have replaced since.
+                # What the hook obtained is judged as obtained. A reference to it its schema still hands the value on
+                # to (``after(f, handler(source))``) is validated with the definition under it once the field is
+                # complete, which a schema given the same ``ref`` in another place may have replaced since. Only
+                # references to what it obtained: one to another type it generated (``handler.generate_schema(T)``,
+                # an input it parses) is its own choice, judged with it as the class docstring says.
+                obtained_refs = {
+                    node['schema_ref']
+                    for made_from in derivation.made_from
+                    for node in _value_schemas(made_from)
+                    if node['type'] == 'definition-ref'
+                }
                 for node in _value_schemas(schema):
                     if (
                         node is not schema
                         and node['type'] == 'definition-ref'
-                        and (ref := node['schema_ref']) not in followed
+                        and (ref := node['schema_ref']) in obtained_refs
+                        and ref not in followed
                         and (target := self._definition(node)) is not None
                         and self._stands_for_union(
                             *(self._non_null_part(target, followed | {ref}) if non_null else (target, followed | {ref})),
