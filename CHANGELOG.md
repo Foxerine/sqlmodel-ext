@@ -35,14 +35,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     value failed with a bare `TypeError`: a constraint applied from outside to a type alias
     of the union (`type N = int | None`; `Annotated[N, Field(ge=1)]`), and a constraint
     behind a validator (`Annotated[str | None, BeforeValidator(f), Field(min_length=1)]`) or
-    a custom type that likewise wraps the schema. Whether an item wraps it is measured by
-    building the schema, so serializers, `Tag` and `SerializeAsAny` in front stay allowed.
+    a custom type that likewise wraps the schema; serializers, `Tag` and `SerializeAsAny` in
+    front stay allowed.
 
   `T | None` written out with the constraint outside and in front of any validator
-  (`Annotated[int | None, Field(ge=1)]`) and `union_mode` stay allowed. Nested positions,
-  PEP 695 type aliases (generic ones with their arguments substituted) and unsubstituted
-  type variables are checked too (`list[Annotated[bool | int, Field(ge=1)]]`). See
-  "Constraints on a union" in the `SQLModelBase` reference.
+  (`Annotated[int | None, Field(ge=1)]`) and `union_mode` stay allowed. The check generates
+  each field's schema as Pydantic does and reports where Pydantic applies a constraint to a
+  union -- nested positions (`list[Annotated[bool | int, Field(ge=1)]]`), type aliases
+  (generic ones with their arguments substituted), type variables, `Final[...]` -- and only
+  there: positions Pydantic generates no schema for (`Callable[..., X]`, the arguments of an
+  opaque type) are not checked. See "Constraints on a union" in the `SQLModelBase` reference.
 
 ### Fixed
 

@@ -97,7 +97,7 @@ def validate_list(cls, items: Sequence[Any]) -> list[Self]
 | `Annotated[str \| None, BeforeValidator(f), Field(min_length=1)]` | `TypeError`：校验器把可空 schema 包了一层，后面的约束不再放到 `str` 上。会包住 schema 的自定义类型同理；序列化器、`Tag`、`SerializeAsAny` 不会（检查时实际构造一次 schema 来判断）。把约束放到校验器前面，或挂到成员上 |
 | `Annotated[int \| str, pydantic.Field(union_mode='left_to_right')]` | 允许：`union_mode` 本来就是给联合用的（`sqlmodel.Field` 不接受这个参数） |
 
-上面被拒的两种 `T | None` 写法，不拒的话传 `None` 会在运行时抛裸 `TypeError`。嵌套位置、类型别名（泛型别名按实参代入）与类型变量同样检查（`list[Annotated[bool | int, Field(ge=1)]]`）。校验器不构成例外：即使前面有校验器把联合变成了单一类型，后面的约束照样拒绝——这时请直接声明那个类型，不要声明联合。
+上面被拒的两种 `T | None` 写法，不拒的话传 `None` 会在运行时抛裸 `TypeError`。检查跟随 Pydantic 自己的 schema 生成：凡是 Pydantic 把约束作用到联合上的地方都拒绝，也只在这些地方拒绝，包括嵌套位置（`list[Annotated[bool | int, Field(ge=1)]]`）、类型别名（泛型别名按实参代入）、类型变量、`Final[...]`。Pydantic 不为之生成 schema 的位置（`Callable[..., X]`、不透明类型的参数）不检查：那里的约束本来就不会被应用。校验器不构成例外：即使前面有校验器把联合变成了单一类型，后面的约束照样拒绝——这时请直接声明那个类型，不要声明联合。
 
 **继承场景**：
 
