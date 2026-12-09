@@ -4925,6 +4925,142 @@ def test_final13_supplemental_guards() -> None:
     assert _GoodCustomNullablePlain.model_validate({'x': 5}).x == 5
 
 
+class _Final13NullBeforeSelf:
+    def __get_pydantic_core_schema__(
+        self, source: Any, handler: GetCoreSchemaHandler,
+    ) -> core_schema.CoreSchema:
+        return core_schema.nullable_schema(
+            core_schema.no_info_before_validator_function(lambda v: v, handler(source)),
+        )
+
+
+type _Final13RecMutA = Annotated[_Final13RecMutB, _Final13NullableAfterHook(), Field(ge=1)]
+type _Final13RecMutB = Annotated[_Final13RecMutA, _Final13NullableAfterHook(), Field(ge=1)]
+type _Final13RecKeepNone = Annotated[_Final13RecKeepNone, _Final13NullBeforeSelf(), Field(ge=1)]
+
+
+def test_final13_r2_branch2_non_null_as_is_and_recursion_guards() -> None:
+    """Final13 R2: guards branch (2) non_null_as_is (kills dropping it), non-union strip, multi-layer nullable, and mutual/keeps_none recursion termination."""
+    class _CoalesceToInt:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = (source, handler)
+            return core_schema.no_info_after_validator_function(
+                lambda v: 0 if v is None else v,
+                core_schema.nullable_schema(core_schema.int_schema()),
+            )
+
+    class _RebuildNullable:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            assert inner['type'] == 'nullable'
+            return core_schema.nullable_schema(inner['schema'])
+
+    # Branch (2) guard: PlainSerializer and nullable(s['schema']) on a custom type with internal nullable
+    class _BMCoalesceSer(BaseModel):
+        x: Annotated[_CoalesceToInt | None, PlainSerializer(lambda v: v), Field(ge=1)]
+
+    class _SMCoalesceSer(SQLModelBase):
+        x: Annotated[_CoalesceToInt | None, PlainSerializer(lambda v: v), Field(ge=1)]
+
+    assert _BMCoalesceSer.model_validate({'x': None}).x is None
+    assert _SMCoalesceSer.model_validate({'x': None}).x is None
+    assert _SMCoalesceSer.model_validate({'x': 5}).x == 5
+    with pytest.raises(ValidationError):
+        _ = _SMCoalesceSer.model_validate({'x': 0})
+
+    class _SMCoalesceRebuild(SQLModelBase):
+        x: Annotated[_CoalesceToInt | None, _RebuildNullable(), Field(ge=1)]
+
+    assert _SMCoalesceRebuild.model_validate({'x': None}).x is None
+    assert _SMCoalesceRebuild.model_validate({'x': 5}).x == 5
+
+    # Stripping default / custom-error around a non-union int stays allowed (matches BaseModel)
+    class _WrapDefault:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.with_default_schema(handler(source), default=5)
+
+    class _WrapCustomErr:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.custom_error_schema(handler(source), custom_error_type='my_err')
+
+    class _StripInner:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            if inner['type'] == 'default':
+                return inner['schema']
+            assert inner['type'] == 'custom-error'
+            return inner['schema']
+
+    class _SMStripDefaultInt(SQLModelBase):
+        x: Annotated[int, _WrapDefault(), _StripInner(), Field(ge=1)]
+
+    class _SMStripCustomErrInt(SQLModelBase):
+        x: Annotated[int, _WrapCustomErr(), _StripInner(), Field(ge=1)]
+
+    assert _SMStripDefaultInt.model_validate({'x': 5}).x == 5
+    assert _SMStripCustomErrInt.model_validate({'x': 5}).x == 5
+
+    # Multi-layer nullable: nullable(nullable(int)) -> nullable(int) allowed; -> bare int rejected
+    def _unwrap_nullable(s: core_schema.CoreSchema) -> core_schema.CoreSchema:
+        assert s['type'] == 'nullable'
+        return s['schema']
+
+    class _DoubleNullable:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(handler(source))
+
+    class _StripToSingleNullable:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(_unwrap_nullable(_unwrap_nullable(handler(source))))
+
+    class _StripAllNullables:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return _unwrap_nullable(_unwrap_nullable(handler(source)))
+
+    class _SMDoubleNullKeep(SQLModelBase):
+        x: Annotated[int | None, _DoubleNullable(), _StripToSingleNullable(), Field(ge=1)]
+
+    assert _SMDoubleNullKeep.model_validate({'x': None}).x is None
+    assert _SMDoubleNullKeep.model_validate({'x': 5}).x == 5
+
+    with pytest.raises(TypeError, match=r'_BadDoubleNullStripAll\.x attaches the constraint'):
+        class _BadDoubleNullStripAll(SQLModelBase):
+            x: Annotated[int | None, _DoubleNullable(), _StripAllNullables(), Field(ge=1)]
+
+    # Mutual recursion with _non_null_part and self-recursion with _keeps_none terminate cleanly
+    class _BMMutRec(BaseModel):
+        x: _Final13RecMutA
+
+    class _SMMutRec(SQLModelBase):
+        x: _Final13RecMutA
+
+    assert _BMMutRec.model_validate({'x': None}).x is None
+    assert _SMMutRec.model_validate({'x': None}).x is None
+    assert _SMMutRec.model_validate({'x': 5}).x == 5
+
+    with pytest.raises(TypeError, match=r'_BadRecKeepNone\.x attaches the constraint'):
+        class _BadRecKeepNone(SQLModelBase):
+            x: _Final13RecKeepNone
+
+
+
 
 
 
