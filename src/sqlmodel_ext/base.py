@@ -668,8 +668,8 @@ class _TracedHandler(CallbackGetCoreSchemaHandler):
             ref = maybe_ref_schema['schema_ref']
             of = next(
                 (
-                    entry for entry in self.obtained
-                    if any(node.schema['type'] == 'definition-ref' and node.schema['schema_ref'] == ref for node in entry.shape)
+                    entry for entry in self.obtained  # as obtained: the hook may have changed it since
+                    if any(node['type'] == 'definition-ref' and node['schema_ref'] == ref for node in _value_schemas(entry.frozen))
                 ),
                 None,
             )
