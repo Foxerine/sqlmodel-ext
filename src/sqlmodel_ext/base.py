@@ -22,6 +22,7 @@ import inspect
 import types
 import typing
 import warnings
+from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextvars import ContextVar
@@ -59,6 +60,7 @@ from sqlmodel.main import (
     FieldInfoMetadata,  # Internal API: pydantic-rebuild-safe sa_type carrier
     get_column_from_field,  # Internal API: stable since sqlmodel 0.0.22
 )
+import typing_extensions
 
 if typing.TYPE_CHECKING:
     from pydantic._internal._schema_generation_shared import GetJsonSchemaFunction  # Internal API: a type alias Pydantic defines for type checkers only
@@ -495,16 +497,62 @@ def _known_constraints(metadata: Sequence[Any]) -> list[str]:
 _UNION_SCHEMA_TYPES: typing.Final = frozenset({'union', 'tagged-union', 'nullable', 'missing-sentinel'})
 """The core schema types that stand for a union of values (``T | None`` is ``nullable``, ``Unset | T`` is ``missing-sentinel``)."""
 
-_RECORDED_METHODS: typing.Final = ('_apply_annotations', '_apply_single_annotation', '_get_wrapped_inner_schema')
-"""The methods of Pydantic's ``GenerateSchema`` that ``_ConstraintRecorder`` overrides."""
+_GENERATE_SCHEMA_METHODS: typing.Final = (
+    '_apply_annotations',
+    '_apply_single_annotation',
+    '_common_field_schema',
+    '_get_wrapped_inner_schema',
+)
+"""The methods of Pydantic's ``GenerateSchema`` that ``_ConstraintRecorder`` overrides or calls."""
 
-if _missing_methods := [name for name in _RECORDED_METHODS if not callable(getattr(GenerateSchema, name, None))]:
+if _missing_methods := [name for name in _GENERATE_SCHEMA_METHODS if not callable(getattr(GenerateSchema, name, None))]:
     # Present with the same signatures in Pydantic 2.12 - 2.14. Without them the overrides would
     # never run and every field would pass the union check unnoticed; fail loudly instead.
     raise ImportError(
-        f"sqlmodel-ext overrides pydantic's GenerateSchema.{', GenerateSchema.'.join(_missing_methods)}, "
+        f"sqlmodel-ext uses pydantic's GenerateSchema.{', GenerateSchema.'.join(_missing_methods)}, "
         + "which this pydantic version does not have; install a sqlmodel-ext release that supports it."
     )
+
+_TYPE_ALIAS_TYPES: typing.Final = (typing.TypeAliasType, typing_extensions.TypeAliasType)
+"""A ``type`` statement's alias and ``typing_extensions.TypeAliasType(...)``: two distinct classes before Python 3.14."""
+
+
+def _declares_union(annotation: Any) -> bool:
+    """
+    Whether ``annotation`` is a union once ``Annotated``, type aliases and ``NewType`` are looked through.
+
+    Only for a schema hook that built its schema without an inner one --
+    ``PlainValidator`` when Pydantic cannot generate the declared type -- where
+    no schema is left to judge by. A value that does not evaluate, or a union
+    spelled as a string, counts as not a union.
+    """
+    seen: list[Any] = []  # compared by equality; ``type A = A`` would otherwise loop forever
+    while annotation not in seen:
+        seen.append(annotation)
+        origin = get_origin(annotation)
+        if origin is types.UnionType or origin is TYPING_UNION:
+            return True
+        if origin is typing.Annotated:
+            annotation = get_args(annotation)[0]
+        elif isinstance(annotation, _TYPE_ALIAS_TYPES) or isinstance(origin, _TYPE_ALIAS_TYPES):
+            alias = annotation if isinstance(annotation, _TYPE_ALIAS_TYPES) else origin
+            try:
+                annotation = alias.__value__
+            except Exception:  # a lazily evaluated value that does not evaluate: Python's own error, any kind
+                return False
+        elif isinstance(annotation, typing.NewType):
+            annotation = annotation.__supertype__
+        else:
+            return False
+    return False
+
+
+def _schema_chain(schema: pydantic_core_schema.CoreSchema) -> Iterator[pydantic_core_schema.CoreSchema]:
+    """``schema`` and the schemas it wraps through ``'schema'`` (``nullable``, ``default``, ``function-before`` / ``-after`` / ``-wrap``, ...), outermost first."""
+    node: pydantic_core_schema.CoreSchema | None = schema
+    while node is not None:
+        yield node
+        node = node.get('schema') if 'schema' in node else None
 
 
 class _Derivation(NamedTuple):
@@ -514,6 +562,36 @@ class _Derivation(NamedTuple):
     made_from: tuple[pydantic_core_schema.CoreSchema, ...]
     from_union_type: bool
     """No inner schema to judge by (the hook built its schema without one), but the type it was given is a union."""
+
+
+class _TracedHandler(CallbackGetCoreSchemaHandler):
+    """
+    The handler a schema hook receives, keeping the schemas the hook obtains through it for its declared type.
+
+    Both ways a hook can obtain one are kept: ``handler(source)`` (the inner
+    schema, with the metadata in front applied) in ``inner``, and
+    ``handler.generate_schema(type)`` in ``generated`` with the type -- the
+    hook's declared type, or another one (``PlainValidator`` generates its
+    ``json_schema_input_type``, ``Any`` by default), told apart by the caller.
+    """
+
+    def __init__(self, handler: GetCoreSchemaHandler, generator: GenerateSchema) -> None:
+        inner: list[pydantic_core_schema.CoreSchema] = []
+
+        def call(source: Any) -> pydantic_core_schema.CoreSchema:
+            schema = handler(source)
+            inner.append(schema)
+            return schema
+
+        super().__init__(call, generator)
+        self.inner: list[pydantic_core_schema.CoreSchema] = inner
+        self.generated: list[tuple[Any, pydantic_core_schema.CoreSchema]] = []
+
+    @typing.override
+    def generate_schema(self, source_type: Any, /) -> pydantic_core_schema.CoreSchema:
+        schema = super().generate_schema(source_type)
+        self.generated.append((source_type, schema))
+        return schema
 
 
 class _ConstraintApplication(NamedTuple):
@@ -527,7 +605,7 @@ class _ConstraintApplication(NamedTuple):
 
 
 # Pydantic warns on every subclass of its schema generator: the class is internal and may change in
-# any minor version. The overridden methods are checked above (``_RECORDED_METHODS``), their
+# any minor version. The methods used are checked above (``_GENERATE_SCHEMA_METHODS``), their
 # behavior by the test suite on each supported Pydantic version.
 with warnings.catch_warnings():
     warnings.filterwarnings('ignore', message='Subclassing `GenerateSchema` is not supported', category=UserWarning)
@@ -573,12 +651,17 @@ with warnings.catch_warnings():
         - a reference to a definition that stands for a union -- a type alias,
           ``nullable`` included, since Pydantic does not look through the
           reference -- resolved once the field's schema is complete, so a
-          recursive alias's reference to itself counts too;
+          recursive alias's reference to itself counts too; a ``default``
+          wrapper in it (``type A = Annotated[bool | int, Field(default=1)]``)
+          is looked through;
         - a schema made out of one that stands for a union: a validator or
-          custom type wrapping it (``_get_wrapped_inner_schema``), or the check
-          of a constraint applied before. A hook that builds its schema without
-          an inner one (``PlainValidator`` when the inner one cannot be
-          generated) is judged by the type Pydantic hands it.
+          custom type wrapping it (``_get_wrapped_inner_schema``; every schema
+          the hook obtains through its handler counts, and every wrapper the
+          hook chains through ``'schema'`` down to it, as in
+          ``nullable(before(handler(source)))``), or the check of a constraint
+          applied before. A hook that builds its schema without obtaining one
+          (``PlainValidator`` when Pydantic cannot generate the declared type)
+          is judged by the type it is handed (``_declares_union``).
 
         ``nullable`` itself is not reported: Pydantic applies the constraint to
         the inner schema instead and calls ``_apply_single_annotation`` again
@@ -620,29 +703,25 @@ with warnings.catch_warnings():
             """
             ``(annotation, constraint names)`` for each place the field attaches a constraint to a union, outermost first.
 
-            The schema is generated the way Pydantic generates the field's
-            (``complete_model_class``, ``GenerateSchema._model_schema`` and
-            ``_common_field_schema``): with the model's config and type-parameter
-            substitutions, with the model on the model-type stack and the field's
-            name set, and with ``ns_resolver`` (the model pushed). Generated any
+            The field's schema is generated by Pydantic's own
+            ``_common_field_schema`` -- the field's metadata, its discriminator
+            and the model's field validators applied as when Pydantic built it --
+            in the context ``complete_model_class`` and ``_model_schema`` give it:
+            the model's config and type-parameter substitutions, the model on the
+            model-type stack, and ``ns_resolver`` (the model pushed). Generated any
             other way, a valid field may fail to build: a self-referencing or
             mutually recursive model needs the model's own name, a nested model
             resolves its annotations in its own module, a forward reference may
             only resolve through the ``model_rebuild()`` call, a hook may read
-            ``handler.field_name``, a type may need ``arbitrary_types_allowed`` or
-            ``regex_engine``. Pydantic generated the field this way already, so an
-            exception here is a defect of this reproduction and propagates. Only
-            the core schema is generated; no validator or serializer is built and
-            no plugin is called.
+            ``handler.field_name`` or expect the discriminated union, a type may
+            need ``arbitrary_types_allowed`` or ``regex_engine``. Pydantic
+            generated the field this way already, so an exception here is a
+            defect of this reproduction and propagates. Only the core schema is
+            generated; no validator or serializer is built and no plugin is called.
             """
             recorder = cls(ConfigWrapper(model.model_config, check=False), ns_resolver, get_model_typevars_map(model))
-            # Built at runtime, not a static type form; a lone ``Annotated[annotation]`` would be a TypeError.
-            annotated: Any = (
-                typing.Annotated[tuple([field_info.annotation, *field_info.metadata])]
-                if field_info.metadata else field_info.annotation
-            )
-            with recorder.model_type_stack.push(model), recorder.field_name_stack.push(name):
-                _ = recorder.generate_schema(annotated)
+            with recorder.model_type_stack.push(model):
+                _ = recorder._common_field_schema(name, field_info, model.__pydantic_decorators__)
             found: list[tuple[Any, list[str]]] = []
             for application in recorder._applications:
                 if not recorder._stands_for_union(application.schema, frozenset()):
@@ -704,27 +783,26 @@ with warnings.catch_warnings():
                     get_inner_schema, annotation, pydantic_js_annotation_functions,
                     check_unsupported_field_info_attributes,
                 )
-            inner: list[pydantic_core_schema.CoreSchema] = []
-
-            def traced_inner(source: Any) -> pydantic_core_schema.CoreSchema:
-                schema = get_inner_schema(source)
-                inner.append(schema)
-                return schema
-
+            traced = _TracedHandler(get_inner_schema, self)
             wrapped = super()._get_wrapped_inner_schema(
-                CallbackGetCoreSchemaHandler(traced_inner, self), annotation, pydantic_js_annotation_functions,
-                check_unsupported_field_info_attributes,
+                traced, annotation, pydantic_js_annotation_functions, check_unsupported_field_info_attributes,
             )
 
             def recorded(source: Any) -> pydantic_core_schema.CoreSchema:
                 schema = wrapped(source)
-                if schema['type'] not in _UNION_SCHEMA_TYPES and all(made is not schema for made in inner):
-                    source_origin = get_origin(source)
-                    self._derivations[id(schema)] = _Derivation(
-                        schema,
-                        tuple(inner),
-                        from_union_type=not inner and (source_origin is types.UnionType or source_origin is TYPING_UNION),
-                    )
+                obtained = [*traced.inner, *(made for of_type, made in traced.generated if of_type == source)]
+                derivation_of = _Derivation(schema, tuple(obtained), from_union_type=not obtained and _declares_union(source))
+                # The hook's schema and the wrappers it chains through ``'schema'`` down to what it obtained
+                # (``nullable(before(handler(source)))``): Pydantic moves a constraint off the outer ``nullable``
+                # onto the next one, which is the hook's making as much as the outer one. The walk stops at any
+                # schema on the obtained ones' own chains: a hook returning a copy (``handler(source).copy()``)
+                # shares their inner schemas, which are not its making.
+                theirs = {id(node) for made in obtained for node in _schema_chain(made)}
+                for node in _schema_chain(schema):
+                    if id(node) in theirs:
+                        break
+                    if node['type'] not in _UNION_SCHEMA_TYPES:
+                        self._derivations[id(node)] = derivation_of._replace(schema=node)
                 return schema
 
             return CallbackGetCoreSchemaHandler(recorded, self)
@@ -740,6 +818,8 @@ with warnings.catch_warnings():
                 ref = schema['schema_ref']
                 target = self.defs.get_schema_from_ref(ref)
                 return ref not in followed and target is not None and self._stands_for_union(target, followed | {ref})
+            if schema['type'] == 'default':
+                return self._stands_for_union(schema['schema'], followed)
             return schema['type'] in _UNION_SCHEMA_TYPES
 
 
@@ -2407,8 +2487,8 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
 
         Pydantic resolves the rebuild's annotations in ``_types_namespace``, or
         else in the caller's namespace, without passing it on; the union check
-        in ``__pydantic_on_complete__`` evaluates forward references and builds
-        part of a field's schema again, and needs the same names. The namespace is
+        in ``__pydantic_on_complete__`` builds each field's schema again, and
+        needs the same names. The namespace is
         computed here as Pydantic computes it (same ``parent_frame_namespace``
         call at the same frame depth), handed to Pydantic explicitly and
         published in ``_rebuild_namespace`` for the duration of the call, so
