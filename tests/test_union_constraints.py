@@ -4144,6 +4144,13 @@ def test_final10_r2_b1_hook_returning_existing_def_ref_does_not_pollute_shared_d
                 return core_schema.int_schema()
             return handler.generate_schema(_SharedModel)
 
+    class _ReturnPlainIntFromListItem:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            list_schema: Any = handler.generate_schema(list[_Final9PlainInt])
+            return list_schema['items_schema']
+
     # Unconstrained hook on union + constrained plain alias/model in the same field must NOT false-positive
     class _GoodSharedAliasAfter(SQLModelBase):
         x: tuple[Annotated[int | str, _ReturnPlainIntAlias()], Annotated[_Final9PlainInt, Field(ge=1)]]
@@ -4151,11 +4158,15 @@ def test_final10_r2_b1_hook_returning_existing_def_ref_does_not_pollute_shared_d
     class _GoodSharedAliasBefore(SQLModelBase):
         x: tuple[Annotated[_Final9PlainInt, Field(ge=1)], Annotated[int | str, _ReturnPlainIntAlias()]]
 
+    class _GoodSharedAliasFromContainer(SQLModelBase):
+        x: tuple[Annotated[int | str, _ReturnPlainIntFromListItem()], Annotated[_Final9PlainInt, Field(ge=1)]]
+
     class _GoodSharedModel(SQLModelBase):
         x: tuple[Annotated[int | str, _ReturnSharedModel()], Annotated[_SharedModel, PydanticField(strict=True)]]
 
     assert _GoodSharedAliasAfter(x=(1, 5)).x == (1, 5)
     assert _GoodSharedAliasBefore(x=(5, 1)).x == (5, 1)
+    assert _GoodSharedAliasFromContainer(x=(1, 5)).x == (1, 5)
     assert _GoodSharedModel(x=(_SharedModel(v=1), _SharedModel(v=2))).x[1].v == 2
 
     # Control: constraining the hook output itself on int | str must still be rejected (Q3)
