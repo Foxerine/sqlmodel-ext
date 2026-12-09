@@ -3235,3 +3235,165 @@ def test_final8_b4_nullable_wrapping_chain_jop_los_with_obtained_rejected() -> N
             x: Annotated[int | None, _NullableLosHook(), Field(ge=1)]
 
 
+type _F8R2DefaultNullAlias = Annotated[int | None, Field(default=None)]
+
+
+def test_final8_r2_guards() -> None:
+    """Final8 R2 guards: B1 non-FP, B2 per-call slicing (same source) & equal-not-identical, B3 2-mod/rebuild/self-ref, B4 one-sided/non-wrapping, NB1."""
+    # 1. B1 non-FP: default(int) and definition-ref(int) stay allowed
+    class _DefaultIntHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.with_default_schema(handler(source), default=5)
+
+    class _RefIntHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref='f8_r2_ref_int_ok')
+
+    class _GoodB1(SQLModelBase):
+        a: Annotated[ByteSize, Field(ge=1)]
+        b: Annotated[int, _DefaultIntHook(), Field(ge=1)]
+        c: Annotated[int, _RefIntHook(), Field(ge=1)]
+
+    assert _GoodB1.model_validate({'a': '1kb', 'b': 2, 'c': 3}).c == 3
+
+    # 2. B2 per-call slicing kill: same source called twice, first inner returns union (discarded), second returns int (kept)
+    class _FirstUnionThenInt:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if handler is None or not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            self.calls += 1
+            if self.calls % 2 == 1:
+                return core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()])
+            return core_schema.int_schema()
+
+    class _CallSameSourceTwiceKeepSecond:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            _ = handler(source)
+            return handler(source)
+
+    class _GoodSameSourceSlice(SQLModelBase):
+        x: Annotated[int, _FirstUnionThenInt(), BeforeValidator(lambda v: v), _CallSameSourceTwiceKeepSecond(), Field(ge=1)]
+
+    assert _GoodSameSourceSlice(x=5).x == 5
+
+    # 3. B2 equal-but-not-identical source (str | int == int | str)
+    class _EqualOrderHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.any_schema()
+            other = str | int
+            inner = handler(other if other == source else source)
+            return core_schema.no_info_after_validator_function(lambda v: v, inner)
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadEqualOrder(SQLModelBase):
+            x: Annotated[int | str, _EqualOrderHook(), Field(ge=1)]
+
+    # 4. B3: 2-module alias chain, model_rebuild explicit ns, self-ref model inside cross-module alias probe
+    m1_name, m2_name, m3_name = '_uc_f8r2_m1', '_uc_f8r2_m2', '_uc_f8r2_m3'
+    m1, m2, m3 = types.ModuleType(m1_name), types.ModuleType(m2_name), types.ModuleType(m3_name)
+    sys.modules[m1_name], sys.modules[m2_name], sys.modules[m3_name] = m1, m2, m3
+    try:
+        exec('class _Op1: pass\ntype DeepU = _Op1 | int\n', m1.__dict__)
+        exec(
+            f'from typing import Annotated, NewType\nfrom pydantic import Field, PlainValidator\n'
+            f'from {m1_name} import DeepU\n'
+            f'NT2 = NewType("NT2", "DeepU")\n'
+            f'type MidAlias = Annotated[NT2, PlainValidator(lambda v: v), Field(ge=1)]\n',
+            m2.__dict__,
+        )
+        exec(
+            'from typing import Annotated, NewType\nfrom pydantic import Field, PlainValidator\n'
+            'class _Op3: pass\n'
+            'NT3 = NewType("NT3", "_Op3 | _F8R2SelfRef")\n'
+            'type AliasSelf = Annotated[NT3, PlainValidator(lambda v: v), Field(ge=1)]\n',
+            m3.__dict__,
+        )
+        mid_alias: Any = m2.MidAlias
+        alias_self: Any = m3.AliasSelf
+
+        with pytest.raises(TypeError, match='attaches the constraint'):
+            _ = create_model('_BadF8R2TwoMod', __base__=SQLModelBase, x=(mid_alias, ...))
+
+        with pytest.raises(TypeError, match='attaches the constraint'):
+            class _F8R2SelfRef(SQLModelBase):
+                x: alias_self  # pyright: ignore[reportInvalidTypeForm]  # runtime TypeAliasType loaded from synthetic module
+    finally:
+        for mod_n in (m1_name, m2_name, m3_name):
+            _ = sys.modules.pop(mod_n, None)
+
+    class _OpRebuild:
+        pass
+
+    rebuild_ns: dict[str, Any] = {'NewType': NewType}
+    exec('_F8R2NTRebuild = NewType("_F8R2NTRebuild", "_F8R2HiddenUnion")', rebuild_ns)
+    nt_rebuild: Any = rebuild_ns['_F8R2NTRebuild']
+    x_ann: Any = Annotated[nt_rebuild, PlainValidator(lambda v: v), Field(ge=1)]
+    y_ann: Any = '_F8R2Later'
+    rebuild_cls = create_model(
+        '_RebuildExplicitNS',
+        __base__=SQLModelBase,
+        x=(x_ann, ...),
+        y=(y_ann, ...),
+    )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        _ = rebuild_cls.model_rebuild(_types_namespace={'_F8R2HiddenUnion': _OpRebuild | None, '_F8R2Later': int})
+    assert rebuild_cls.__pydantic_complete__ is False
+
+    # 5. B4: one-sided jop & second-step chain rejected; non-wrapping jop allowed
+    class _OneSidedJop:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            inner = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.json_or_python_schema(
+                    json_schema=core_schema.int_schema(),
+                    python_schema=core_schema.no_info_before_validator_function(lambda v: None if v == 'none' else v, inner),
+                ),
+            )
+
+    class _NonWrappingJop:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if hasattr(handler, 'generate_schema'):
+                _ = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.json_or_python_schema(json_schema=core_schema.int_schema(), python_schema=core_schema.int_schema()),
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadOneSidedJop(SQLModelBase):
+            x: Annotated[int | None, _OneSidedJop(), Field(ge=1)]
+
+    class _GoodNonWrappingJop(SQLModelBase):
+        x: Annotated[int | None, _NonWrappingJop(), Field(ge=1)] = None
+
+    assert _GoodNonWrappingJop(x=None).x is None
+    assert _GoodNonWrappingJop(x=5).x == 5
+
+    # 6. NB1: _non_null_part looks through default (kills mutation removing default from _non_null_part)
+    class _RebuildIntNullable:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if hasattr(handler, 'generate_schema'):
+                _ = handler(source)
+            return core_schema.nullable_schema(core_schema.int_schema())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+
+        class _GoodNB1(SQLModelBase):
+            x: Annotated[_F8R2DefaultNullAlias, _RebuildIntNullable(), Field(ge=1)]
+
+    assert _GoodNB1(x=None).x is None
+    assert _GoodNB1(x=5).x == 5
+    with pytest.raises(ValidationError):
+        _ = _GoodNB1(x=0)
+
+
+
