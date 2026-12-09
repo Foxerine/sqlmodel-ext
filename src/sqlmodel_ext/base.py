@@ -561,35 +561,86 @@ class _Derivation(NamedTuple):
     """Judged instead (``_ConstraintRecorder._generates_union``) when the hook obtained no schema, so ``made_from`` is empty."""
 
 
+def _result_schema(schema: pydantic_core_schema.CoreSchema) -> pydantic_core_schema.CoreSchema | None:
+    """
+    The schema whose result ``schema`` returns as its own, or ``None``.
+
+    That is the inner schema of ``default``, ``custom-error``, ``json``,
+    ``definitions`` and ``function-before`` (a before validator changes the
+    input, not what the inner schema returns), and the last step of a
+    ``chain``. Pydantic applies a constraint to such a schema as a whole (it
+    moves one only through ``nullable``), so a constraint on it checks values
+    of the inner schema's type. Not ``function-after`` / ``-wrap`` /
+    ``-plain``, whose function decides the result; whether their inner schema
+    stands for a union is tracked as a derivation (``_ConstraintRecorder``).
+    """
+    if (
+        schema['type'] == 'default'
+        or schema['type'] == 'custom-error'
+        or schema['type'] == 'definitions'
+        or schema['type'] == 'function-before'
+    ):
+        return schema['schema']
+    if schema['type'] == 'json':
+        return schema.get('schema')
+    if schema['type'] == 'chain':
+        return schema['steps'][-1] if schema['steps'] else None
+    return None
+
+
+def _shape(schema: pydantic_core_schema.CoreSchema) -> tuple[tuple[int, str], ...]:
+    """The identity and type of every schema in ``_value_schemas(schema)``, to tell whether a hook changed ``schema`` in place."""
+    return tuple((id(node), node['type']) for node in _value_schemas(schema))
+
+
+class _Obtained(NamedTuple):
+    """A schema a hook obtained through its handler."""
+
+    requested: Any
+    """The type the hook asked for."""
+    schema: pydantic_core_schema.CoreSchema
+    shape: tuple[tuple[int, str], ...]
+    """``_shape(schema)`` when the hook obtained it."""
+
+
 class _TracedHandler(CallbackGetCoreSchemaHandler):
     """
     The handler a schema hook receives, keeping every schema the hook obtains through it, with the type it asked for.
 
-    Both ways a hook can obtain one are kept: ``handler(type)`` (the inner
-    schema, with the metadata in front applied) and
-    ``handler.generate_schema(type)``. Only those for the hook's declared type
-    are what the hook made its schema out of; the caller tells them apart.
-    ``PlainValidator`` generates its ``json_schema_input_type`` too (``Any`` by
-    default), a hook may inspect another type first, or build its schema from
-    another one (``handler(str)`` on ``str | int``) -- which turns the declared
-    union into one type and is reported as such (see ``_ConstraintRecorder``).
+    Every way a hook can obtain one is kept: ``handler(type)`` (the inner
+    schema, with the metadata in front applied), ``handler.generate_schema(type)``,
+    and ``handler.resolve_ref_schema(schema)`` on one of those (the definition a
+    reference stands for, kept with the type the reference was obtained for).
+    Only those for the hook's declared type are what the hook made its schema
+    out of; the caller tells them apart. ``PlainValidator`` generates its
+    ``json_schema_input_type`` too (``Any`` by default), a hook may inspect
+    another type first, or build its schema from another one (``handler(str)``
+    on ``str | int``) -- which turns the declared union into one type and is
+    reported as such (see ``_ConstraintRecorder``).
     """
 
     def __init__(self, handler: GetCoreSchemaHandler, generator: GenerateSchema) -> None:
-        obtained: list[tuple[Any, pydantic_core_schema.CoreSchema]] = []
+        obtained: list[_Obtained] = []
 
         def call(source: Any) -> pydantic_core_schema.CoreSchema:
             schema = handler(source)
-            obtained.append((source, schema))
+            obtained.append(_Obtained(source, schema, _shape(schema)))
             return schema
 
         super().__init__(call, generator)
-        self.obtained: list[tuple[Any, pydantic_core_schema.CoreSchema]] = obtained
+        self.obtained: list[_Obtained] = obtained
 
     @typing.override
     def generate_schema(self, source_type: Any, /) -> pydantic_core_schema.CoreSchema:
         schema = super().generate_schema(source_type)
-        self.obtained.append((source_type, schema))
+        self.obtained.append(_Obtained(source_type, schema, _shape(schema)))
+        return schema
+
+    @typing.override
+    def resolve_ref_schema(self, maybe_ref_schema: pydantic_core_schema.CoreSchema) -> pydantic_core_schema.CoreSchema:
+        schema = super().resolve_ref_schema(maybe_ref_schema)
+        if (of := next((entry for entry in self.obtained if entry.schema is maybe_ref_schema), None)) is not None:
+            self.obtained.append(_Obtained(of.requested, schema, _shape(schema)))
         return schema
 
 
@@ -650,21 +701,25 @@ with warnings.catch_warnings():
         - a reference to a definition that stands for a union -- a type alias,
           ``nullable`` included, since Pydantic does not look through the
           reference -- resolved once the field's schema is complete, so a
-          recursive alias's reference to itself counts too; a ``default``
-          wrapper in it (``type A = Annotated[bool | int, Field(default=1)]``)
-          is looked through;
+          recursive alias's reference to itself counts too;
+        - a schema returning the result of one that stands for a union
+          (``_result_schema``: ``default``, ``custom-error``, ``json``,
+          ``function-before``, the last step of a ``chain``), such as the
+          ``default`` of ``type A = Annotated[bool | int, Field(default=1)]``;
         - a schema made out of one that stands for a union: a validator or
           custom type wrapping it (``_get_wrapped_inner_schema``; every schema
-          the hook obtains through its handler for its declared type counts),
-          or the check of a constraint applied before. When the hook's schema
-          is a ``nullable``, Pydantic applies the constraint to the schema
-          inside it, which is made out of what the hook obtained if it wraps
-          that whole (``nullable(before(handler(source)))``), and otherwise
+          the hook obtains through its handler for its declared type counts,
+          including a definition it resolves a reference to), or the check of
+          a constraint applied before. When the hook's schema is a
+          ``nullable``, Pydantic applies the constraint to the schema inside
+          it, which is made out of what the hook obtained if it hands the value
+          to that whole (``nullable(before(handler(source)))``), and otherwise
           out of its non-``None`` part (a copy, a rebuilt schema). A hook that
           builds its schema without obtaining one (``PlainValidator`` when
-          Pydantic cannot generate the declared type) is judged, once a
-          constraint is applied to it, by the declared type generated with
-          arbitrary types allowed (``_generates_union``).
+          Pydantic cannot generate the declared type), or changes what it
+          obtained in place, is judged, once a constraint is applied to it, by
+          the declared type generated with arbitrary types allowed
+          (``_generates_union``).
 
         ``nullable`` itself is not reported: Pydantic applies the constraint to
         the inner schema instead and calls ``_apply_single_annotation`` again
@@ -804,7 +859,11 @@ with warnings.catch_warnings():
             def recorded(source: Any) -> pydantic_core_schema.CoreSchema:
                 start = len(traced.obtained)  # this call's, when Pydantic calls the hook more than once
                 schema = wrapped(source)
-                obtained = tuple(made for of_type, made in traced.obtained[start:] if of_type == source)
+                mine = [entry for entry in traced.obtained[start:] if entry.requested == source]
+                # A hook that changed what it obtained in place (``s['schema'] = after(f, s['schema'])``) no longer
+                # returns what Pydantic made: it is judged by its declared type, as one that obtained nothing.
+                changed = any(_shape(entry.schema) != entry.shape for entry in mine)
+                obtained = () if changed else tuple(entry.schema for entry in mine)
                 declared = None if obtained else _Declared(
                     source,
                     self.model_type_stack.get(),
@@ -891,9 +950,21 @@ with warnings.catch_warnings():
                 schema: pydantic_core_schema.CoreSchema,
                 followed: frozenset[str],
         ) -> pydantic_core_schema.CoreSchema:
-            """``schema`` without its outer ``nullable`` wrappers, looking through ``default`` wrappers and references to definitions; ``followed``: the references already followed."""
-            if schema['type'] == 'nullable' or schema['type'] == 'default':
-                return self._non_null_part(schema['schema'], followed)
+            """
+            What ``schema`` validates once ``None`` is taken out: the inside of its outer ``nullable`` layers.
+
+            They are reached through references to definitions and through
+            wrappers that return their inner schema's result (``_result_schema``).
+            Inside a ``nullable`` only further ``nullable`` layers are taken off:
+            a reference there is the non-``None`` member itself (``N | None`` with
+            ``type N = int | None`` keeps ``N``, a union). ``followed``: the
+            references already followed.
+            """
+            if schema['type'] == 'nullable':
+                # The first schema inside that is not ``nullable`` (Pydantic moves a constraint through each layer).
+                return next(node for node in _value_schemas(schema['schema']) if node['type'] != 'nullable')
+            if (inner := _result_schema(schema)) is not None:
+                return self._non_null_part(inner, followed)
             if (
                 schema['type'] == 'definition-ref'
                 and (ref := schema['schema_ref']) not in followed
@@ -917,13 +988,13 @@ with warnings.catch_warnings():
                 ):
                     return True
                 # Made out of no union, but a hook's schema may be one itself: a reference to a definition it gave a
-                # ``ref`` (``nullable_schema(handler(source), ref=...)``), or a ``default`` wrapping one.
+                # ``ref`` (``nullable_schema(handler(source), ref=...)``), or a wrapper returning one's result.
             if schema['type'] == 'definition-ref':
                 ref = schema['schema_ref']
                 target = self.defs.get_schema_from_ref(ref)
                 return ref not in followed and target is not None and self._stands_for_union(target, followed | {ref})
-            if schema['type'] == 'default':
-                return self._stands_for_union(schema['schema'], followed)
+            if (inner := _result_schema(schema)) is not None:
+                return self._stands_for_union(inner, followed)
             return schema['type'] in _UNION_SCHEMA_TYPES
 
 
