@@ -310,6 +310,7 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
 | `model_json_schema()` | 开启 `omitted_sentinel` 时，给可省略字段（含嵌套模型与自引用模型）注入哨兵分支。必须在 `model_json_schema()` 出口处做：`__get_pydantic_json_schema__` 看到的是 Pydantic 之后还会重组的中间产物 |
 | `__pydantic_init_subclass__` + `model_post_init` | 类创建时发现 `JSON100K` / `JSONList100K` 字段，构造时检查可编码性与 100K 上限——`table=True` 模型跳过 Pydantic 校验，这道检查依然生效。覆写 `model_post_init` 必须调用 `super()` |
 | `__pydantic_on_complete__` | 值约束挂在联合上、而不是挂在某个成员上时（`Annotated[bool \| int, Field(ge=1)]`、`Annotated[Unset \| int, Field(ge=1)]`）抛 `TypeError`，见[联合上的约束](/reference/base-classes#sqlmodelbase)。Pydantic 在所有字段都解析完后才调用它，所以含前向引用的类在 `model_rebuild()` 时检查，`defer_build=True` 的模型在第一次使用时检查。覆写必须调用 `super()` |
+| `model_rebuild()` | 行为与 Pydantic 的相同；另外把这次重建所用的命名空间交给 `__pydantic_on_complete__` 里的联合检查（它要重新构造字段 schema 的一部分，需要同样的名字，而 Pydantic 不往下传这个命名空间）。覆写必须调用 `super()` |
 | `__get_pydantic_json_schema__` | 修复 `$ref` 属性丢失 `description` |
 | `submitted_fields_among()` | 显式提交的字段 ∩ 给定模型的字段 |
 | `validate_list()` / `get_computed_field_names()` | 批量转换 / 列出 computed 字段 |

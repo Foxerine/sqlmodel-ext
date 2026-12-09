@@ -23,16 +23,24 @@ import types
 import typing
 from collections.abc import Mapping
 from collections.abc import Sequence
-from typing import Any, Self, get_args, get_origin
+from contextvars import ContextVar
+from typing import Any, NamedTuple, Self, get_args, get_origin
 
-from pydantic import AliasChoices, BaseModel, TypeAdapter, model_validator
+from pydantic import AliasChoices, BaseModel, model_validator
 from pydantic import Field as PydanticField
-from pydantic._internal._generics import replace_types  # Internal API: Pydantic's own type-parameter substitution; same signature 2.12 - 2.14
+from pydantic._internal._config import ConfigWrapper  # Internal API: a model's config as Pydantic's schema generation reads it; same signature 2.12 - 2.14
+from pydantic._internal._generate_schema import GenerateSchema  # Internal API: builds a field's schema as Pydantic does; same signature 2.12 - 2.14
+from pydantic._internal._generics import (  # Internal API: Pydantic's own type-parameter handling; same signatures 2.12 - 2.14
+    get_model_typevars_map,
+    replace_types,
+)
 from pydantic._internal._known_annotated_metadata import (  # Internal API: Pydantic's own reading of constraint metadata; same signatures 2.12 - 2.14
     collect_known_metadata,
     expand_grouped_metadata,
 )
 from pydantic._internal._model_construction import unpack_lenient_weakvaluedict  # Internal API: reads __pydantic_parent_namespace__ as Pydantic does; same signature 2.12 - 2.14
+from pydantic._internal._namespace_utils import MappingNamespace, NsResolver  # Internal API: the namespaces Pydantic resolves a model's annotations in; same signatures 2.12 - 2.14
+from pydantic._internal._typing_extra import parent_frame_namespace  # Internal API: the caller namespace model_rebuild() uses; same signature 2.12 - 2.14
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema as pydantic_core_schema
@@ -462,7 +470,26 @@ _UNION_CONSTRAINTS: typing.Final = frozenset({'union_mode'})
 """The constraints Pydantic defines for a union itself; every other known constraint on a union is rejected."""
 
 
-def _stays_nullable(union: Any, metadata: Sequence[Any], model: type[BaseModel]) -> bool:
+_rebuild_namespace: ContextVar[tuple[type[BaseModel], MappingNamespace] | None] = ContextVar(
+    '_rebuild_namespace', default=None,
+)
+"""
+The model ``SQLModelBase.model_rebuild()`` is completing, with the namespace it completes it in.
+
+Pydantic resolves the rebuild's annotations in that namespace but does not keep
+it: neither the class nor ``__pydantic_on_complete__`` receives it, and
+``_stays_nullable`` needs it to build part of a field's schema again.
+"""
+
+
+class _Field(NamedTuple):
+    """A model field, as the context Pydantic builds the field's schema in."""
+
+    model: type[BaseModel]
+    name: str
+
+
+def _stays_nullable(union: Any, metadata: Sequence[Any], field: _Field) -> bool:
     """
     Whether Pydantic's schema for ``union`` (a ``T | None``) is still the nullable one after ``metadata`` is applied.
 
@@ -475,25 +502,36 @@ def _stays_nullable(union: Any, metadata: Sequence[Any], model: type[BaseModel])
     into ``metadata``, and their other attributes, which do not change the
     schema type, would make Pydantic warn outside a model field.
 
-    The schema is built in the field's context, as Pydantic builds the
-    field's: with ``model``'s config (without ``arbitrary_types_allowed`` or
-    ``regex_engine`` a valid field may not build at all) and in ``model``'s
-    namespace (a type variable's bound may be a string naming a type there).
+    The schema is generated the way Pydantic generates the field's
+    (``complete_model_class``, ``GenerateSchema._model_schema`` and
+    ``_common_field_schema``): with the model's config and type-parameter
+    substitutions, with the model on the namespace and model-type stacks and
+    the field's name set, and in the namespace Pydantic completed the model in
+    -- the model's parent namespace, and during ``model_rebuild()`` the
+    rebuild's namespace under it (``_rebuild_namespace``). Built any other way,
+    a valid field may fail to build: a self-referencing or mutually recursive
+    model needs the model's own name, a nested model resolves its annotations
+    in its own module, a forward reference may only resolve through the
+    ``model_rebuild()`` call, a hook may read ``handler.field_name``, a type may
+    need ``arbitrary_types_allowed`` or ``regex_engine``. Only the core schema
+    is generated, before Pydantic's cleaning, which is the schema its decision
+    is made on; no validator or serializer is built and no plugin is called.
     """
+    model, name = field
+    rebuild = _rebuild_namespace.get()
+    rebuild_ns = rebuild[1] if rebuild is not None and rebuild[0] is model else {}
+    parent_ns = unpack_lenient_weakvaluedict(model.__pydantic_parent_namespace__) or {}
+    ns_resolver = NsResolver(parent_namespace={**rebuild_ns, **parent_ns})
+    generator = GenerateSchema(
+        ConfigWrapper(model.model_config, check=False),
+        ns_resolver,
+        get_model_typevars_map(model),
+    )
     items = [item for item in metadata if not isinstance(item, FieldInfo)]
-    annotated: Any = typing.Annotated[tuple([union, *items])]  # built at runtime, not a static type form
-    config = model.model_config.copy()
-    config['defer_build'] = True  # built once, by the rebuild below, in the model's namespace
-    adapter = TypeAdapter[Any](annotated, config=config)
-    module = sys.modules.get(model.__module__)
-    namespace = {
-        **(vars(module) if module is not None else {}),
-        **(unpack_lenient_weakvaluedict(model.__pydantic_parent_namespace__) or {}),
-    }
-    _ = adapter.rebuild(force=True, _types_namespace=namespace)
-    schema = adapter.core_schema
-    if schema['type'] == 'definitions':  # only ever the outermost layer, when the type has references
-        schema = schema['schema']
+    # Built at runtime, not a static type form; a lone ``Annotated[union]`` would be a TypeError.
+    annotated: Any = typing.Annotated[tuple([union, *items])] if items else union
+    with generator.model_type_stack.push(model), ns_resolver.push(model), generator.field_name_stack.push(name):
+        schema = generator.generate_schema(annotated)
     return schema['type'] == 'nullable'
 
 
@@ -561,7 +599,7 @@ def _resolve(annotation: Any) -> Any:
 
 def _union_level_constraints(
         annotation: Any,
-        model: type[BaseModel],
+        field: _Field,
         metadata: Sequence[Any] = (),
         expanding: tuple[Any, ...] = (),
 ) -> list[tuple[Any, list[str]]]:
@@ -623,7 +661,7 @@ def _union_level_constraints(
     union to it.
 
     :param annotation: a field's ``FieldInfo.annotation``, or any part of an annotation
-    :param model: the model the field belongs to (its config and namespace, for ``_stays_nullable``)
+    :param field: the field the annotation belongs to (its schema context, for ``_stays_nullable``)
     :param metadata: the metadata Pydantic applies to ``annotation`` (a field's ``FieldInfo.metadata``)
     :param expanding: the alias annotations (``Json``, ``Tree[int]``) being expanded on the current path
     :returns: ``(union, constraint names)`` for each offending place, outermost first
@@ -644,17 +682,17 @@ def _union_level_constraints(
         value_origin = get_origin(_resolve(value))
         if names and (value_origin is types.UnionType or value_origin is TYPING_UNION):
             found.append((annotation, names))
-        found.extend(_union_level_constraints(value, model, (), (*expanding, annotation)))
+        found.extend(_union_level_constraints(value, field, (), (*expanding, annotation)))
         return found
     if isinstance(annotation, typing.TypeVar):
         target = _type_var_target(annotation)
-        return [] if target is None else _union_level_constraints(target, model, metadata, expanding)
+        return [] if target is None else _union_level_constraints(target, field, metadata, expanding)
     if isinstance(annotation, typing.NewType):
         # Pydantic validates a ``NewType`` inline as its supertype.
-        return _union_level_constraints(annotation.__supertype__, model, metadata, expanding)
+        return _union_level_constraints(annotation.__supertype__, field, metadata, expanding)
     if origin is typing.Annotated:
         inner, *inner_metadata = get_args(annotation)
-        return _union_level_constraints(inner, model, [*inner_metadata, *metadata], expanding)
+        return _union_level_constraints(inner, field, [*inner_metadata, *metadata], expanding)
     args = get_args(annotation)
     found = []
     if origin is types.UnionType or origin is TYPING_UNION:
@@ -670,14 +708,14 @@ def _union_level_constraints(
                     index + 1 for index, item in enumerate(expanded)
                     if hasattr(item, '__get_pydantic_core_schema__')
                     and _known_constraints(expanded[index + 1:])
-                    and not _stays_nullable(annotation, expanded[:index + 1], model)
+                    and not _stays_nullable(annotation, expanded[:index + 1], field)
                 ),
                 len(expanded),
             )
             names = _known_constraints(expanded[cut:])
             if names:
                 found.append((annotation, names))
-            found.extend(_union_level_constraints(members[0], model, expanded[:cut], expanding))
+            found.extend(_union_level_constraints(members[0], field, expanded[:cut], expanding))
             return found
         names = _known_constraints(metadata)
         if names:
@@ -685,7 +723,7 @@ def _union_level_constraints(
     elif origin is typing.Literal:
         return found
     for arg in args:
-        found.extend(_union_level_constraints(arg, model, (), expanding))
+        found.extend(_union_level_constraints(arg, field, (), expanding))
     return found
 
 
@@ -2294,7 +2332,7 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
         """
         super().__pydantic_on_complete__()
         for name, field_info in cls.model_fields.items():
-            offending = _union_level_constraints(field_info.annotation, cls, field_info.metadata)
+            offending = _union_level_constraints(field_info.annotation, _Field(cls, name), field_info.metadata)
             if offending:
                 union, constraints = offending[0]
                 raise TypeError(
@@ -2307,6 +2345,39 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
                     + "and not behind a validator. If a validator turns the union into one type, "
                     + "declare that type instead of the union."
                 )
+
+    @classmethod
+    @typing.override
+    def model_rebuild(
+            cls,
+            *,
+            force: bool = False,
+            raise_errors: bool = True,
+            _parent_namespace_depth: int = 2,
+            _types_namespace: MappingNamespace | None = None,
+    ) -> bool | None:
+        """
+        Pydantic's ``model_rebuild()``, with its namespace made available to ``__pydantic_on_complete__``.
+
+        Pydantic resolves the rebuild's annotations in ``_types_namespace``, or
+        else in the caller's namespace, without passing it on; the union check
+        in ``__pydantic_on_complete__`` builds part of a field's schema again
+        and needs the same names (``_stays_nullable``). The namespace is
+        computed here as Pydantic computes it (same ``parent_frame_namespace``
+        call at the same frame depth), handed to Pydantic explicitly and
+        published in ``_rebuild_namespace`` for the duration of the call, so
+        both resolve in one namespace. Pydantic's own behavior is unchanged.
+        """
+        if _types_namespace is None:
+            _types_namespace = (
+                parent_frame_namespace(parent_depth=_parent_namespace_depth, force=True) or {}
+                if _parent_namespace_depth > 0 else {}
+            )
+        token = _rebuild_namespace.set((cls, _types_namespace))
+        try:
+            return super().model_rebuild(force=force, raise_errors=raise_errors, _types_namespace=_types_namespace)
+        finally:
+            _rebuild_namespace.reset(token)
 
     @typing.override
     def model_post_init(self, context: Any, /) -> None:
