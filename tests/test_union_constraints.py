@@ -5481,6 +5481,36 @@ def test_final14_r3_meaning_and_observe_guards() -> None:
 
     assert _SMPeekWrapBefore.model_validate({'x': 5}).x == 5
 
+    # 2b. Obtain ref directly from a TypeAliasType (no prior hook `recorded`), overwrite that ref via a union hook, then wrap original ref in before (kills dropping `_frozen`'s `_observe` AND kills `_observe` overwriting)
+    class _OverwriteGivenRef:
+        def __init__(self, target_ref: str) -> None:
+            self.target_ref = target_ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref=self.target_ref)
+
+    class _PeekOverwriteAliasRefWrapBefore:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            assert inner['type'] == 'definition-ref'
+            _ = handler.generate_schema(Annotated[_Final14Union, _OverwriteGivenRef(inner['schema_ref'])])
+            return core_schema.no_info_before_validator_function(lambda v: v, inner)
+
+    class _BMOverwriteAliasBefore(BaseModel):
+        x: Annotated[_Final14PlainInt, _PeekOverwriteAliasRefWrapBefore(), Field(ge=1)]
+
+    assert _BMOverwriteAliasBefore.model_validate({'x': 5}).x == 5
+
+    class _SMOverwriteAliasBefore(SQLModelBase):
+        x: Annotated[_Final14PlainInt, _PeekOverwriteAliasRefWrapBefore(), Field(ge=1)]
+
+    assert _SMOverwriteAliasBefore.model_validate({'x': 5}).x == 5
+
     # 3. Both positions constrained + wrapped; 3 positions alternating U / int / U and int / U / int
     class _SMBothConstrained(SQLModelBase):
         x: tuple[
