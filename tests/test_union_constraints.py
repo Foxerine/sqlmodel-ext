@@ -5060,6 +5060,166 @@ def test_final13_r2_branch2_non_null_as_is_and_recursion_guards() -> None:
             x: _Final13RecKeepNone
 
 
+type _Final14Union = bool | int
+type _Final14Nullable = int | None
+type _Final14PlainInt = int
+
+
+def test_final14_b1_inplace_schema_ref_mutation_cannot_bypass_derivation() -> None:
+    """Final14 B1: mutating `schema_ref` in place on an obtained `definition-ref` must not pass `theirs`."""
+    class _MutateRefInPlace:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            plain_ref = handler.generate_schema(_Final14PlainInt)
+            assert plain_ref['type'] == 'definition-ref'
+            inner = handler(source)
+            assert inner['type'] == 'definition-ref'
+            inner['schema_ref'] = plain_ref['schema_ref']
+            return inner
+
+    class _MutateInnerRefInPlace:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            plain_ref = handler.generate_schema(_Final14PlainInt)
+            assert plain_ref['type'] == 'definition-ref'
+            inner = handler(source)
+            assert inner['type'] == 'nullable'
+            nested: Any = inner['schema']
+            assert nested['type'] == 'definition-ref'
+            nested['schema_ref'] = plain_ref['schema_ref']
+            return inner
+
+    # By Q3, turning a declared union alias into a single type via in-place schema_ref mutation must be rejected,
+    # just like returning handler.generate_schema(_Final14PlainInt) directly.
+    with pytest.raises(TypeError, match=r'_BadMutateUnionRef\.x attaches the constraint'):
+        class _BadMutateUnionRef(SQLModelBase):
+            x: Annotated[_Final14Union, _MutateRefInPlace(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_BadMutateNullableRef\.x attaches the constraint'):
+        class _BadMutateNullableRef(SQLModelBase):
+            x: Annotated[_Final14Nullable, _MutateRefInPlace(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_BadMutateInnerUnionRef\.x attaches the constraint'):
+        class _BadMutateInnerUnionRef(SQLModelBase):
+            x: Annotated[_Final14Union | None, _MutateInnerRefInPlace(), Field(ge=1)]
+
+
+def test_final14_b2_reusable_hook_ref_isolated_across_positions() -> None:
+    """Final14 B2: a hook returning a schema with a fixed `ref` at two positions in one field must neither FP nor FN."""
+    class _FixedRefHook:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref='final14-fixed-hook-ref')
+
+    # B2a (false positive): valid int+ge=1 followed by unconstrained union with the same hook ref
+    class _BMValidWithLaterUnion(BaseModel):
+        x: tuple[
+            Annotated[int, _FixedRefHook(), Field(ge=1)],
+            Annotated[_Final14Union, _FixedRefHook()],
+        ]
+
+    assert _BMValidWithLaterUnion.model_validate({'x': (5, 2)}).x == (5, 2)
+
+    class _SMValidWithLaterUnion(SQLModelBase):
+        x: tuple[
+            Annotated[int, _FixedRefHook(), Field(ge=1)],
+            Annotated[_Final14Union, _FixedRefHook()],
+        ]
+
+    assert _SMValidWithLaterUnion.model_validate({'x': (5, 2)}).x == (5, 2)
+
+    # B2b (false negative): invalid union+ge=1 followed by unconstrained int with the same hook ref
+    with pytest.raises(TypeError, match=r'_BadUnionWithLaterInt\.x attaches the constraint'):
+        class _BadUnionWithLaterInt(SQLModelBase):
+            x: tuple[
+                Annotated[_Final14Union, _FixedRefHook(), Field(ge=1)],
+                Annotated[int, _FixedRefHook()],
+            ]
+
+
+def test_final14_supplemental_guards() -> None:
+    """Final14 supplemental guards: all library field_types aliases, field_validator json_schema_input_type, inherited extra, table metadata cleanup, defer_build repeat failure."""
+    import sqlmodel_ext.field_types as ft
+
+    # 1. Every public field_types alias + | None + partial=True produces zero union-constraint false positives
+    tested = 0
+    for name in dir(ft):
+        if name.startswith('_') or name in ('max_length_of', 'Array', 'Numeric', 'Decimal', 'Annotated', 'Any', 'Field'):
+            continue
+        obj: Any = getattr(ft, name)
+        if isinstance(obj, (types.ModuleType, types.FunctionType)):
+            continue
+        try:
+            base_cls = type(f'_F14Base_{name}', (SQLModelBase,), {'__annotations__': {'a': obj, 'b': obj | None}})
+            _ = type(f'_F14Patch_{name}', (base_cls,), {}, partial=True)
+            tested += 1
+        except TypeError as exc:
+            if 'attaches the constraint' in str(exc):
+                pytest.fail(f'Unexpected union-constraint rejection on field_types.{name}: {exc}')
+        except Exception:
+            pass
+    assert tested >= 50
+
+    # 2. @field_validator(json_schema_input_type=...) with constrained union is rejected
+    with pytest.raises(TypeError, match=r'_BadFVJsonInput\.x attaches the constraint'):
+        class _BadFVJsonInput(SQLModelBase):
+            x: int
+
+            @field_validator('x', mode='before', json_schema_input_type=Annotated[bool | int, Field(ge=1)])
+            @classmethod
+            def _coerce(cls, v: Any) -> int:
+                return int(v)
+
+    # 3. Inherited __pydantic_extra__ from extra='forbid' base checked when subclass enables extra='allow'
+    class _ForbidBaseWithExtra(SQLModelBase):
+        __pydantic_extra__: dict[str, Annotated[bool | int, PydanticField(ge=1)]]
+
+    with pytest.raises(TypeError, match=r'_AllowChildInheritsExtra\.__pydantic_extra__ attaches the constraint'):
+        class _AllowChildInheritsExtra(_ForbidBaseWithExtra):
+            model_config = SQLModelExtConfig(extra='allow')
+
+    # 4. table=True failing __pydantic_on_complete__ leaves no table registered in SQLModel.metadata
+    with pytest.raises(TypeError, match=r'_F14BadTable\.x attaches the constraint'):
+        class _F14BadTable(SQLModelBase, table=True):
+            id: int | None = Field(default=None, primary_key=True)
+            x: Annotated[bool | int, Field(ge=10)] = Field(sa_type=JSON)
+    assert '_f14badtable' not in SQLModel.metadata.tables
+
+    # 5. table=True BeforeValidator + sqlmodel.Field allowed (hoisted before validator) vs pydantic.Field rejected
+    class _F14TableBvSqlmodel(SQLModelBase, table=True):
+        id: int | None = Field(default=None, primary_key=True)
+        x: Annotated[str | None, BeforeValidator(lambda v: v), Field(min_length=1)] = None
+
+    assert _F14TableBvSqlmodel.model_validate({'x': None}).x is None
+    assert _F14TableBvSqlmodel.model_validate({'x': 'ok'}).x == 'ok'
+
+    with pytest.raises(TypeError, match=r'_F14TableBvPydantic\.x attaches the constraint'):
+        class _F14TableBvPydantic(SQLModelBase, table=True):
+            id: int | None = Field(default=None, primary_key=True)
+            x: Annotated[str | None, BeforeValidator(lambda v: v), PydanticField(min_length=1)] = None
+
+    # 6. defer_build=True failure stays rejected across init, model_validate, model_json_schema, and model_rebuild
+    class _F14DeferBad(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_F14DeferBad\.x attaches the constraint'):
+        _ = _F14DeferBad(x=5)
+    with pytest.raises(TypeError, match=r'_F14DeferBad\.x attaches the constraint'):
+        _ = _F14DeferBad(x=5)
+    with pytest.raises(TypeError, match=r'_F14DeferBad\.x attaches the constraint'):
+        _ = _F14DeferBad.model_validate({'x': 5})
+    with pytest.raises(TypeError, match=r'_F14DeferBad\.x attaches the constraint'):
+        _ = _F14DeferBad.model_json_schema()
+    with pytest.raises(TypeError, match=r'_F14DeferBad\.x attaches the constraint'):
+        _ = _F14DeferBad.model_rebuild()
+
+
+
 
 
 
