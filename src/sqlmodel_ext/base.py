@@ -31,8 +31,9 @@ from pydantic import AliasChoices, BaseModel, model_validator
 from pydantic import Field as PydanticField
 from pydantic._internal._config import ConfigWrapper  # Internal API: a model's config as Pydantic's schema generation reads it; same signature 2.12 - 2.14
 from pydantic._internal._generate_schema import GenerateSchema  # Internal API: builds a field's schema as Pydantic does; same signature 2.12 - 2.14
-from pydantic._internal._generics import (  # Internal API: Pydantic's own type-parameter handling; same signatures 2.12 - 2.14
+from pydantic._internal._generics import (  # Internal API: Pydantic's own type-parameter handling; same signatures 2.12 - 2.14 (get_standard_typevars_map fills PEP 696 defaults from 2.14 on)
     get_model_typevars_map,
+    get_standard_typevars_map,
     replace_types,
 )
 from pydantic._internal._known_annotated_metadata import (  # Internal API: Pydantic's own reading of constraint metadata; same signatures 2.12 - 2.14
@@ -592,14 +593,17 @@ def _alias_of(annotation: Any) -> typing_extensions.TypeAliasType | None:
 
 def _expand_alias(annotation: Any, alias: typing_extensions.TypeAliasType, field: _Field) -> Any:
     """
-    The value of a PEP 695 alias annotation, evaluated and with the arguments of ``Alias[...]`` substituted as Pydantic does.
+    The value of a type alias annotation, evaluated and with the arguments of ``Alias[...]`` substituted, as Pydantic does.
 
-    Pydantic evaluates the value with the alias pushed on its namespace
-    resolver (a string value, or strings inside it, resolve in the alias's
-    module), then substitutes the arguments; the caller pushes the alias on
-    ``field.ns_resolver`` the same way. A parameter left out (PEP 696 default)
-    stays a type variable; with a ``ParamSpec`` / ``TypeVarTuple`` parameter
-    the value is returned without substitution.
+    The steps are Pydantic's own (``GenerateSchema._type_alias_type_schema``):
+    it evaluates the value with the alias pushed on its namespace resolver (a
+    string value, or strings inside it, resolve in the alias's module) -- the
+    caller pushes the alias on ``field.ns_resolver`` the same way -- then
+    substitutes the arguments with ``replace_types`` and
+    ``get_standard_typevars_map``. The substitution therefore follows the
+    installed Pydantic: ``ParamSpec`` / ``TypeVarTuple`` parameters included,
+    and from 2.14 on a left-out parameter takes its PEP 696 default (2.12 leaves
+    it a type variable).
 
     :param annotation: ``alias`` itself, or ``alias[...]``
     :param alias: the ``TypeAliasType``
@@ -611,27 +615,30 @@ def _expand_alias(annotation: Any, alias: typing_extensions.TypeAliasType, field
         # Not resolvable here, so not evaluated by Pydantic either (see ``_evaluated``); the walk
         # evaluates the value's parts one by one, leaving the ones that do not resolve as they are.
         value = alias.__value__
-    # Declared with ``typing_extensions``' type-parameter classes; at runtime the parameters of both
-    # kinds of alias are ``typing.TypeVar`` & co. (measured, 3.12 and 3.14), what the checks below test.
-    params: tuple[Any, ...] = alias.__type_params__
-    if alias is not annotation and all(isinstance(param, typing.TypeVar) for param in params):
-        value = replace_types(value, {
-            param: arg for param, arg in zip(params, get_args(annotation))
-            if isinstance(param, typing.TypeVar)
-        })
-    return value
+    try:
+        return replace_types(value, get_standard_typevars_map(annotation))
+    except TypeError:
+        # Arguments that do not fit the parameters: Pydantic fails on them where it generates the
+        # alias, so this alias sits where it generates no schema (see ``_evaluated``); looked at unsubstituted.
+        return value
 
 
-def _type_var_target(type_var: typing.TypeVar, field: _Field) -> Any:
+def _type_var_target(type_var: typing_extensions.TypeVar, field: _Field) -> Any:
     """
     The type Pydantic validates an unsubstituted type variable as, in Pydantic's order, with forward references evaluated.
 
-    Its PEP 696 default (Python 3.13+), else the union of its constraints, else
-    its bound; ``None`` when it has none of them (validated as anything).
+    Its PEP 696 default, else the union of its constraints, else its bound;
+    ``None`` when it has none of them (validated as anything). The default is
+    read as Pydantic reads it (``_unsubstituted_typevar_schema``), whatever the
+    Python version: ``typing.TypeVar`` has ``has_default()`` from 3.13 on,
+    ``typing_extensions.TypeVar`` on every version.
     """
-    if sys.version_info >= (3, 13) and type_var.has_default():
-        # Statically unreachable at the checker's pythonVersion 3.12 (lowest supported); runs on 3.13+.
-        return _evaluated(type_var.__default__, field)  # pyright: ignore[reportUnreachable]
+    try:
+        has_default = type_var.has_default()
+    except AttributeError:  # a ``typing.TypeVar`` before Python 3.13
+        has_default = False
+    if has_default:
+        return _evaluated(type_var.__default__, field)
     if type_var.__constraints__:
         # ``typing.Union`` rather than ``|``: evaluated constraints may still be ``None``.
         return TYPING_UNION[tuple(_evaluated(constraint, field) for constraint in type_var.__constraints__)]
@@ -655,7 +662,7 @@ def _resolve(annotation: Any, field: _Field) -> Any:
             elif (alias := _alias_of(annotation)) is not None:
                 pushed.enter_context(field.ns_resolver.push(alias))
                 annotation = _expand_alias(annotation, alias, field)
-            elif isinstance(annotation, typing.TypeVar) and (target := _type_var_target(annotation, field)) is not None:
+            elif isinstance(annotation, typing_extensions.TypeVar) and (target := _type_var_target(annotation, field)) is not None:
                 annotation = target
             elif isinstance(annotation, typing.NewType):
                 annotation = annotation.__supertype__
@@ -767,7 +774,7 @@ def _union_level_constraints(
                 found.append((annotation, names))
             found.extend(_union_level_constraints(value, field, (), (*expanding, annotation)))
         return found
-    if isinstance(annotation, typing.TypeVar):
+    if isinstance(annotation, typing_extensions.TypeVar):
         target = _type_var_target(annotation, field)
         return [] if target is None else _union_level_constraints(target, field, metadata, expanding)
     if isinstance(annotation, typing.NewType):
