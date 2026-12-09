@@ -34,6 +34,7 @@ from pydantic import (
     Json,
     PlainSerializer,
     PlainValidator,
+    PydanticSchemaGenerationError,
     PydanticUndefinedAnnotation,
     SecretStr,
     SerializeAsAny,
@@ -2821,6 +2822,102 @@ def test_pair9_r3_b2_nullable_before_copied_or_rebuilt_union_rejected() -> None:
     with pytest.raises(TypeError, match='attaches the constraint'):
         class _BadRebuiltNullableBefore(SQLModelBase):
             x: Annotated[bool | int, _RebuildNullableBefore(), Field(ge=10)]
+
+
+# ==================== Pair9 Round 4: supplemental guards (R4-M1/M2/M3) & R4-B1/R4-B2 repros ====================
+
+
+class _Pair9R4AlwaysFail:
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+        raise PydanticSchemaGenerationError('always fails')
+
+
+type _Pair9R4RecAF = Annotated[_Pair9R4RecAF | _Pair9R4AlwaysFail, PlainValidator(lambda v: 1)]  # pyright: ignore[reportGeneralTypeIssues]  # recursive PEP 695 union alias handled by Pydantic
+
+
+class _Pair9R4NeedsFieldName:
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+        if handler.field_name != 'target_field':
+            raise RuntimeError(f'bad field_name: {handler.field_name!r}')
+        return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()])
+
+
+type _Pair9R4FieldNameAlias = _Pair9R4NeedsFieldName | _Pair9Opaque
+type _Pair9R4SelfAlias = Self | _Pair9Opaque  # pyright: ignore[reportGeneralTypeIssues]  # Self in alias resolved inside model context
+
+
+def test_pair9_r4_supplemental_guards() -> None:
+    """Pair9 R4 guards: kills R4-M1 (lazy probe / N1 zero-warning), R4-M2 (_probing under constraint), R4-M3 (direct union fallback)."""
+    # 1. Kills R4-M1: field without constraints never probes (0 warnings on non-type instance, exactly 2 hook calls on recursive alias)
+    _non_type = object()
+    with warnings.catch_warnings(record=True) as ext_warns:
+        warnings.simplefilter('always')
+
+        class _NoConstraintObj(SQLModelBase):
+            x: Annotated[_non_type, PlainValidator(lambda v: 1)]  # pyright: ignore[reportInvalidTypeForm]  # runtime arbitrary non-type with PlainValidator
+
+    assert len(ext_warns) == 0
+    assert _NoConstraintObj(x='a').x == 1
+
+    _Pair9R3CountingNoCall.calls = 0
+
+    class _NoConstraintRec(SQLModelBase):
+        x: _Pair9R3RecValid
+
+    assert _NoConstraintRec.__pydantic_complete__ is True
+    assert _Pair9R3CountingNoCall.calls == 2
+
+    # 2. Kills R4-M2: constrained recursive no-call hook triggers lazy probe, and _probing stops recursion at <= 4 calls
+    _Pair9R3CountingNoCall.calls = 0
+
+    class _ConstrainedRec(SQLModelBase):
+        x: Annotated[_Pair9R3RecValid, Field(ge=1)]
+
+    assert _ConstrainedRec.__pydantic_complete__ is True
+    assert _Pair9R3CountingNoCall.calls <= 4
+
+    # 3. Kills R4-M3: probe failure on AlwaysFail falls back to direct-union check and rejects
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadRecAF(SQLModelBase):
+            x: Annotated[_Pair9R4RecAF, Field(ge=1)]
+
+
+def test_pair9_r4_b1_lazy_generates_union_preserves_model_and_field_stacks() -> None:
+    """R4-B1: lazy _generates_union runs after _common_field_schema exits, so model_type_stack and field_name_stack must be captured at recording time."""
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadFieldNameAlias(SQLModelBase):
+            target_field: Annotated[_Pair9R4FieldNameAlias, PlainValidator(lambda v: 1), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadSelfAlias(SQLModelBase):
+            x: Annotated[_Pair9R4SelfAlias, PlainValidator(lambda v: 1), Field(ge=1)]
+
+
+def test_pair9_r4_b2_nullable_bytesize_hook_not_false_positive() -> None:
+    """R4-B2: below outer nullable, ByteSize's internal coercion union must not cause DeepCopyHook or nullable(ByteSize) hooks to false-positive."""
+    class _DeepCopyHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return copy.deepcopy(handler(source))
+
+    class _NullableByteSizeHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(handler.generate_schema(ByteSize))
+
+    class _GoodDeepCopyByteSize(SQLModelBase):
+        x: Annotated[ByteSize | None, _DeepCopyHook(), Field(ge=1024)] = None
+
+    class _GoodNullableByteSize(SQLModelBase):
+        x: Annotated[ByteSize | None, _NullableByteSizeHook(), Field(ge=1024)] = None
+
+    for cls in (_GoodDeepCopyByteSize, _GoodNullableByteSize):
+        assert cls(x=None).x is None
+        val = cls(x='2KB').x
+        assert val is not None and int(val) == 2000
+        with pytest.raises(ValidationError):
+            _ = cls(x='512B')
+
 
 
 
