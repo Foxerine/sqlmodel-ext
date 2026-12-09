@@ -6,12 +6,16 @@ Covers P1-P10 of ``SQLModelBase.__pydantic_on_complete__`` and
 (R2-B1..R2-B3/R2-NB1), and the pre-existing B2 STI queue regression marker.
 """
 import json
+import os
+import pathlib
+import subprocess
 import sys
 import types
 import typing
+import warnings
 from collections.abc import Callable, Iterator
 from decimal import Decimal
-from typing import Annotated, Any, Final, Generic, Literal, NewType, Self, TypeVar, Union
+from typing import Annotated, Any, Final, Generic, Literal, NamedTuple, NewType, Self, TypedDict, TypeVar, Union
 
 import annotated_types as at
 import pydantic
@@ -22,6 +26,7 @@ from pydantic import (
     AllowInfNan,
     BaseModel,
     BeforeValidator,
+    ByteSize,
     Discriminator,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
@@ -29,6 +34,7 @@ from pydantic import (
     PlainSerializer,
     PlainValidator,
     PydanticUndefinedAnnotation,
+    SecretStr,
     SerializeAsAny,
     SkipValidation,
     Strict,
@@ -2369,6 +2375,238 @@ def test_final7_b2_lazy_attribute_and_type_error_in_non_schema_positions() -> No
         cb_non_type_union=lambda: None,
     )
     assert inst.op_attr == 'ok'
+
+
+# ==================== Pair9: supplemental guards & B1-B4 repros ====================
+
+
+type _Pair9DefUnion = Annotated[bool | int, Field(default=1)]
+type _Pair9DefNull = Annotated[int | None, Field(default=None)]
+type _Pair9DefFactory = Annotated[bool | int, Field(default_factory=lambda: 1)]
+
+
+class _Pair9Opaque:
+    pass
+
+
+type _Pair9OpaqueUnion = _Pair9Opaque | int
+type _Pair9OpaqueNull = _Pair9Opaque | None
+_Pair9NTDef = NewType('_Pair9NTDef', Annotated[bool | int, Field(default=1)])  # pyright: ignore[reportGeneralTypeIssues]  # NewType over Annotated is valid at runtime and handled by Pydantic
+_Pair9OpaqueNT = NewType('_Pair9OpaqueNT', _Pair9Opaque | int)  # pyright: ignore[reportGeneralTypeIssues]  # NewType over Union is valid at runtime and handled by Pydantic
+
+
+def test_pair9_supplemental_guards() -> None:
+    """Supplemental guards: M4/M5/M6 mutation kills, Json[...], built-in union-coercion types, TypedDict/NamedTuple/dict-key, CopyHook."""
+    # 1. Kills M4: _apply_single_annotation passes False so UnsupportedFieldAttributeWarning is not duplicated
+    with warnings.catch_warnings(record=True) as plain_warns:
+        warnings.simplefilter('always')
+
+        class _PlainWarnModel(BaseModel):
+            x: list[Annotated[int, PydanticField(default=1)]]
+
+    with warnings.catch_warnings(record=True) as ext_warns:
+        warnings.simplefilter('always')
+
+        class _ExtWarnModel(SQLModelBase):
+            x: list[Annotated[int, PydanticField(default=1)]]
+
+    assert len(plain_warns) == 1
+    assert len(ext_warns) == 1
+    assert _PlainWarnModel(x=[2]).x == [2]
+    assert _ExtWarnModel(x=[2]).x == [2]
+
+    # 2. Kills M5: import-time guard fails loudly with ImportError if a recorded GenerateSchema method is missing
+    import sqlmodel_ext as _pkg
+
+    assert _pkg.__file__ is not None
+    pkg_parent = str(pathlib.Path(_pkg.__file__).resolve().parent.parent)
+    env = {**os.environ, 'PYTHONPATH': pkg_parent}
+    probe_m5 = subprocess.run(
+        [
+            sys.executable,
+            '-c',
+            (
+                'from pydantic._internal._generate_schema import GenerateSchema\n'
+                'delattr(GenerateSchema, "_apply_single_annotation")\n'
+                'import sqlmodel_ext.base\n'
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert probe_m5.returncode != 0
+    assert 'ImportError' in probe_m5.stderr
+    assert '_apply_single_annotation' in probe_m5.stderr
+
+    # 3. Kills M6: importing sqlmodel_ext under -W error emits no GenerateSchema subclassing UserWarning
+    probe_m6 = subprocess.run(
+        [sys.executable, '-W', 'error', '-c', 'import sqlmodel_ext'],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert probe_m6.returncode == 0, probe_m6.stderr
+
+    # 4. Json[...] wrapping union/nullable with outer constraint rejected; Json[int] allowed
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadJsonUnion(SQLModelBase):
+            x: Annotated[Json[bool | int], Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadJsonNull(SQLModelBase):
+            x: Annotated[Json[int | None], Field(ge=1)]
+
+    class _GoodJsonInt(SQLModelBase):
+        x: Annotated[Json[int], Field(ge=1)]
+
+    assert _GoodJsonInt(x='5').x == 5
+
+    # 5. Built-in Pydantic types that internally use union schemas for coercion stay allowed
+    class _GoodBuiltins(SQLModelBase):
+        size: Annotated[ByteSize, Field(ge=1024)]
+        secret: Annotated[SecretStr, Field(min_length=1)]
+        path: Annotated[pathlib.Path, PydanticField(strict=True)]
+
+    built = _GoodBuiltins(size=ByteSize(2048), secret=SecretStr('abc'), path=pathlib.Path('.'))
+    assert int(built.size) == 2048
+
+    # 6. Annotated[Unset | None, Field(ge=1)] rejected; Unset | Annotated[int | None, Field(ge=1)] allowed
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadUnsetNone(SQLModelBase):
+            x: Annotated[Unset | None, Field(ge=1)] = Unset
+
+    class _GoodUnsetOpt(SQLModelBase):
+        x: Unset | Annotated[int | None, Field(ge=1)] = Unset
+
+    assert _GoodUnsetOpt().x is Unset
+    assert _GoodUnsetOpt(x=None).x is None
+    assert _GoodUnsetOpt(x=3).x == 3
+
+    # 7. TypedDict / NamedTuple / dict key with union constraint rejected; ConfigDict str_min_length allowed
+    class _BadTD(TypedDict):
+        y: Annotated[bool | int, Field(ge=10)]
+
+    class _BadNT(NamedTuple):
+        y: Annotated[bool | int, Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadWithTD(SQLModelBase):
+            x: _BadTD
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadWithNT(SQLModelBase):
+            x: _BadNT
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadDictKey(SQLModelBase):
+            x: dict[Annotated[bool | int, Field(ge=10)], str]
+
+    class _GoodConfigStrMin(SQLModelBase):
+        model_config = SQLModelExtConfig(str_min_length=1)
+        x: str | int
+
+    assert _GoodConfigStrMin(x=5).x == 5
+
+    # 8. CopyHook returning handler(source).copy(): nullable stays allowed, BeforeValidator(nullable) rejected
+    class _CopyHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return handler(source).copy()
+
+    class _GoodCopyNull(SQLModelBase):
+        x: Annotated[int | None, _CopyHook(), Field(ge=1)] = None
+
+    assert _GoodCopyNull(x=None).x is None
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadCopyBeforeNull(SQLModelBase):
+            x: Annotated[int | None, BeforeValidator(lambda v: v), _CopyHook(), Field(ge=1)] = None
+
+
+def test_pair9_b1_default_wrapper_in_alias_and_newtype_rejected() -> None:
+    """B1: _annotated_schema wraps Field(default=...) in a 'default' CoreSchema outside _apply_single_annotation; constraints applied from outside must still be rejected."""
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadDefUnion(SQLModelBase):
+            x: Annotated[_Pair9DefUnion, Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadDefNull(SQLModelBase):
+            x: Annotated[_Pair9DefNull, Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadDefFactory(SQLModelBase):
+            x: Annotated[_Pair9DefFactory, Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNTDef(SQLModelBase):
+            x: Annotated[_Pair9NTDef, Field(ge=10)]  # pyright: ignore[reportInvalidTypeForm]  # runtime NewType over Annotated
+
+
+def test_pair9_b2_hook_nullable_wrapper_and_generate_schema_rejected() -> None:
+    """B2: hooks returning nullable(wrapped_union) or calling handler.generate_schema(source) must not evade union derivation tracking."""
+    class _NullableWrap:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(core_schema.no_info_before_validator_function(lambda v: v, handler(source)))
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullableWrap(SQLModelBase):
+            x: Annotated[bool | int, _NullableWrap(), Field(ge=10)]
+
+    class _GenSchemaWrap:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler.generate_schema(source))
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadGenSchemaAlias(SQLModelBase):
+            x: Annotated[_BoolOrIntAlias, _GenSchemaWrap(), Field(ge=10)]
+
+
+def test_pair9_b3_plain_validator_on_aliased_or_newtype_opaque_union_rejected() -> None:
+    """B3: PlainValidator over an ungeneratable union behind TypeAliasType or NewType must still be rejected when followed by a constraint."""
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadOpaqueNullAlias(SQLModelBase):
+            x: Annotated[_Pair9OpaqueNull, PlainValidator(lambda v: None), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadOpaqueUnionAlias(SQLModelBase):
+            x: Annotated[_Pair9OpaqueUnion, PlainValidator(lambda v: 1), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadOpaqueNT(SQLModelBase):
+            x: Annotated[_Pair9OpaqueNT, PlainValidator(lambda v: 1), Field(ge=1)]  # pyright: ignore[reportInvalidTypeForm]  # runtime NewType over Union
+
+
+def test_pair9_b4_field_discriminator_passed_to_recorder() -> None:
+    """B4: field_info.discriminator must be applied during _ConstraintRecorder generation so valid BaseModel hooks expecting tagged-union do not crash."""
+    class _ExpectTagged:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            s = handler(source)
+            if s['type'] != 'tagged-union':
+                raise RuntimeError(f"Expected tagged-union, got {s['type']}")
+            return s
+
+    class _PlainAnnotatedDisc(BaseModel):
+        x: Annotated[_Cat | _Dog, Field(discriminator='kind'), _ExpectTagged()]
+
+    class _PlainRhsDisc(BaseModel):
+        x: Annotated[_Cat | _Dog, _ExpectTagged()] = Field(discriminator='kind')
+
+    assert _PlainAnnotatedDisc.__pydantic_complete__ is True
+    assert _PlainRhsDisc.__pydantic_complete__ is True
+
+    class _ExtAnnotatedDisc(SQLModelBase):
+        x: Annotated[_Cat | _Dog, Field(discriminator='kind'), _ExpectTagged()]
+
+    class _ExtRhsDisc(SQLModelBase):
+        x: Annotated[_Cat | _Dog, _ExpectTagged()] = Field(discriminator='kind')
+
+    assert _ExtAnnotatedDisc.__pydantic_complete__ is True
+    assert _ExtRhsDisc.__pydantic_complete__ is True
+    assert isinstance(_ExtAnnotatedDisc(x={'kind': 'cat'}).x, _Cat)
+    assert isinstance(_ExtRhsDisc(x={'kind': 'dog'}).x, _Dog)
+
 
 
 
