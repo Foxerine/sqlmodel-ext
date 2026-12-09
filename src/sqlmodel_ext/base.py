@@ -24,6 +24,7 @@ import types
 import typing
 import warnings
 from collections.abc import Generator
+from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -564,8 +565,14 @@ class _Derivation(NamedTuple):
 
     schema: pydantic_core_schema.CoreSchema
     made_from: tuple[pydantic_core_schema.CoreSchema, ...]
-    non_null: bool
-    """Made out of the non-``None`` part of ``made_from`` (or of ``declared``): a hook's schema below its own outer ``nullable``."""
+    below_nullable: bool
+    """
+    A hook's schema below its own outer ``nullable``.
+
+    It is made out of the non-``None`` part of ``made_from`` (or of
+    ``declared``) unless a ``nullable`` is left below it, which lets ``None``
+    through to the constraint (``_ConstraintRecorder._keeps_none``).
+    """
     declared: _Declared | None
     """Judged instead (``_ConstraintRecorder._generates_union``) when the hook obtained no schema, so ``made_from`` is empty."""
 
@@ -749,13 +756,16 @@ with warnings.catch_warnings():
           including a definition it resolves a reference in it to, each judged
           as it was when obtained, should the hook change it in place), or the
           check of a constraint applied before. A hook that gives its schema a
-          ``ref`` gets back a reference to it; its schema is the definition.
-          When the hook's schema is a ``nullable``, Pydantic applies the
-          constraint to the schema inside it, which is made out of what the
-          hook obtained if it hands the value to that whole or to a copy of it
+          ``ref`` gets back a reference to it; its schema is the definition
+          (not so for a reference to a definition it obtained, which is
+          shared). When the hook's schema is a ``nullable``, Pydantic applies
+          the constraint to the schema inside it, which is made out of what the
+          hook obtained if a ``nullable`` is left below it -- what it obtained,
+          a copy, a definition of ``T | None`` let ``None`` through
           (``nullable(before(handler(source)))``,
-          ``nullable(wrap(handler(source).copy()))``), and otherwise out of its
-          non-``None`` part (a rebuilt schema). A hook that
+          ``nullable(wrap(handler(source).copy()))``) -- and otherwise out of
+          its non-``None`` part (``nullable(before(handler(source)['schema']))``,
+          a rebuilt schema). A hook that
           builds its schema without obtaining one (``PlainValidator`` when
           Pydantic cannot generate the declared type) is judged, once a
           constraint is applied to it, by the declared type generated with
@@ -936,7 +946,7 @@ with warnings.catch_warnings():
             # ``False``: Pydantic has emitted these warnings when it generated the field.
             result = super()._apply_single_annotation(schema, metadata, False)
             if result is not schema and result['type'] not in _UNION_SCHEMA_TYPES:
-                self._derivations[id(result)] = _Derivation(result, (schema,), non_null=False, declared=None)
+                self._derivations[id(result)] = _Derivation(result, (schema,), below_nullable=False, declared=None)
             return result
 
         @typing.override
@@ -970,9 +980,10 @@ with warnings.catch_warnings():
                     self._types_namespace,
                 )
                 # Pydantic applies a constraint to the hook's schema, or through its outer ``nullable`` wrappers to
-                # the schema inside them. That one is made out of what the hook obtained when it hands the value to
-                # it whole (``nullable(before(handler(source)))``, ``nullable(chain([handler(source), ...]))``), and
-                # otherwise out of its non-``None`` part (``deepcopy(handler(source))``, ``nullable(int_schema())``).
+                # the schema inside them. That one is made out of what the hook obtained, and out of its non-``None``
+                # part only if no ``nullable`` is left below it (``_keeps_none``, judged when the field is complete):
+                # ``nullable(before(handler(source)))`` or ``nullable(wrap(deepcopy(handler(source))))`` lets
+                # ``None`` through, ``nullable(before(handler(source)['schema']))`` does not.
                 # What was obtained is judged as it was obtained (``_Obtained.frozen``): the hook may have changed it
                 # in place (``s['schema'] = after(f, s['schema'])``, ``s.clear(); s.update(...)``). The schemas the
                 # obtained ones hand the value to are theirs, not the hook's (``handler(source).copy()`` shares
@@ -983,14 +994,15 @@ with warnings.catch_warnings():
                     and tuple(id(child) for child in _value_children(node.schema)) == node.children
                 }
                 # A hook that gave its schema a ``ref`` gets back a reference to it (Pydantic stores the schema as a
-                # definition); its schema is that definition -- unless the reference is one it obtained.
+                # definition); its schema is that definition. A reference to one that the hook obtained in any way
+                # (for any type, anywhere in what it obtained) is not: that definition is shared, with whatever else
+                # refers to it.
                 made = schema
                 if (
                     schema['type'] == 'definition-ref'
                     and (target := self.defs.get_schema_from_ref(schema['schema_ref'])) is not None
-                    and all(
-                        node['type'] != 'definition-ref' or node['schema_ref'] != schema['schema_ref']
-                        for entry in mine for node in _value_schemas(entry.frozen)
+                    and schema['schema_ref'] not in _mentioned_refs(
+                        part for entry in traced.obtained[start:] for part in (entry.schema, entry.frozen)
                     )
                 ):
                     made = target
@@ -1000,15 +1012,10 @@ with warnings.catch_warnings():
                         below_nullable = True
                         continue
                     if id(node) not in theirs and node['type'] not in _UNION_SCHEMA_TYPES:
-                        # Handing the value to what was obtained, or to a copy of it (``handler(source).copy()``).
-                        wraps_obtained = any(
-                            below is entry.schema or below == entry.frozen
-                            for below in _value_schemas(node) for entry in mine
-                        )
                         self._derivations[id(node)] = _Derivation(
                             node,
                             tuple(entry.frozen for entry in mine),
-                            non_null=below_nullable and not wraps_obtained,
+                            below_nullable=below_nullable,
                             declared=declared,
                         )
                     break
@@ -1122,13 +1129,14 @@ with warnings.catch_warnings():
             """Whether ``schema`` stands for a union (see the class docstring); ``followed``: the references already followed."""
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
+                non_null = derivation.below_nullable and not self._keeps_none(schema, frozenset())
                 if derivation.declared is not None:
                     if id(schema) not in self._declared_unions:
-                        self._declared_unions[id(schema)] = self._generates_union(derivation.declared, derivation.non_null)
+                        self._declared_unions[id(schema)] = self._generates_union(derivation.declared, non_null)
                     if self._declared_unions[id(schema)]:
                         return True
                 elif any(
-                    self._stands_for_union(self._non_null_part(made_from, frozenset()) if derivation.non_null else made_from, followed)
+                    self._stands_for_union(self._non_null_part(made_from, frozenset()) if non_null else made_from, followed)
                     for made_from in derivation.made_from
                 ):
                     return True
@@ -1141,6 +1149,48 @@ with warnings.catch_warnings():
             if (inner := _result_schema(schema)) is not None:
                 return self._stands_for_union(inner, followed)
             return schema['type'] in _UNION_SCHEMA_TYPES
+
+        def _keeps_none(self, schema: pydantic_core_schema.CoreSchema, followed: frozenset[str]) -> bool:
+            """
+            Whether a ``nullable`` is among the schemas ``schema`` hands the value to (``_value_schemas``), references followed.
+
+            A hook's schema below its own outer ``nullable`` that hands the
+            value on to one -- what it obtained, a copy of it, a definition of
+            ``T | None`` -- lets ``None`` through to the constraint. Judged as
+            the field schema is complete: the definitions are all there, and
+            the schema is the one the constraint applies to.
+            """
+            for node in _value_schemas(schema):
+                if node['type'] == 'nullable':
+                    return True
+                if (
+                    node['type'] == 'definition-ref'
+                    and (ref := node['schema_ref']) not in followed
+                    and (target := self.defs.get_schema_from_ref(ref)) is not None
+                    and self._keeps_none(target, followed | {ref})
+                ):
+                    return True
+            return False
+
+
+def _mentioned_refs(schemas: Iterable[pydantic_core_schema.CoreSchema]) -> set[str]:
+    """Every reference name anywhere in ``schemas``: the ``ref`` a schema defines and the ``schema_ref`` a reference points to."""
+    refs: set[str] = set()
+    seen: set[int] = set()
+    pending: list[object] = list(schemas)
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, Mapping):
+            for key in ('ref', 'schema_ref'):
+                if isinstance(name := value.get(key), str):
+                    refs.add(name)
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return refs
 
 
 optional_dto_registry: list[type] = []
