@@ -11,7 +11,7 @@ import types
 import typing
 from collections.abc import Callable, Iterator
 from decimal import Decimal
-from typing import Annotated, Any, Generic, Literal, Self, TypeVar, Union
+from typing import Annotated, Any, Final, Generic, Literal, Self, TypeVar, Union
 
 import annotated_types as at
 import pydantic
@@ -160,6 +160,14 @@ _Final4CollapseNone = te.TypeAliasType(
 _Final4TEBareTV = te.TypeVar('_Final4TEBareTV', default=bool | int)
 _Final4TEBareDefaultAlias = te.TypeAliasType(
     '_Final4TEBareDefaultAlias', Annotated[_Final4TEBareTV, Field(ge=10)], type_params=(_Final4TEBareTV,),
+)
+_Final4UDep = te.TypeVar('_Final4UDep', default=_Final4T1)
+_Final4DepAlias = te.TypeAliasType(
+    '_Final4DepAlias', Annotated[_Final4T1 | _Final4UDep, Field(ge=10)], type_params=(_Final4T1, _Final4UDep),
+)
+_Final4UStrBad = te.TypeVar('_Final4UStrBad', default='bool | int')
+_Final4StrBadDef = te.TypeAliasType(
+    '_Final4StrBadDef', Annotated[_Final4UStrBad, Field(ge=10)], type_params=(_Final4T1, _Final4UStrBad),
 )
 
 
@@ -1834,10 +1842,36 @@ def test_final4_b2_generic_alias_with_paramspec_and_pep696_default_collapse() ->
 
         assert _GoodCollapseNone(x=None).x is None
         assert _GoodCollapseNone(x=12).x == 12
+
+        class _GoodDepAlias(SQLModelBase):
+            x: _Final4DepAlias[int]
+
+        assert _GoodDepAlias(x=10).x == 10
     else:
         with pytest.raises(TypeError):
             class _BadCollapseNone212(SQLModelBase):
                 x: _Final4CollapseNone[int] = None
+
+        with pytest.raises(TypeError):
+            class _BadDepAlias212(SQLModelBase):
+                x: _Final4DepAlias[int]
+
+    with pytest.raises(TypeError):
+        class _BadDepAliasUnion(SQLModelBase):
+            x: _Final4DepAlias[bool | int]
+
+    with pytest.raises(TypeError):
+        class _BadStrDefAlias(SQLModelBase):
+            x: _Final4StrBadDef[str]
+
+    # 3. Literal[None] in union and Final[bool | int] match Pydantic's rejection / stripping
+    with pytest.raises(TypeError):
+        class _BadLiteralNone(SQLModelBase):
+            x: Annotated[int | Literal[None], Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadFinalUnion(SQLModelBase):
+            x: Annotated[Final[bool | int], Field(ge=10)]
 
 
 
