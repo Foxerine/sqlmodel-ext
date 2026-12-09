@@ -5380,6 +5380,158 @@ def test_final14_r2_fixed_ref_after_nullable_recursive_and_resolved_mutation_gua
             x: Annotated[_Final14AliasToUnion, _MutateResolvedRef(), Field(ge=1)]
 
 
+def test_final14_r3_b1_peek_overwriting_ref_before_constraint_or_after() -> None:
+    """Final14 R3-B1: _Meaning must preserve the first-observed definition separately from the validated definition when a hook peeks another type sharing the same ref."""
+    class _FixedRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref='final14-r3-b1-ref')
+
+    class _PeekIntReturnMine:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            _ = handler.generate_schema(Annotated[int, _FixedRef()])
+            return inner
+
+    class _PeekUnionReturnMine:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            _ = handler.generate_schema(Annotated[_Final14Union, _FixedRef()])
+            return inner
+
+    # 1a (FN): U -> FixedRef -> PeekIntReturnMine -> ge=1 must still be rejected per Q3
+    with pytest.raises(TypeError, match=r'_BadPeekIntDirect\.x attaches the constraint'):
+        class _BadPeekIntDirect(SQLModelBase):
+            x: Annotated[_Final14Union, _FixedRef(), _PeekIntReturnMine(), Field(ge=1)]
+
+    # 1b (FP): int -> FixedRef -> PeekUnionReturnMine -> ge=1 is valid on BaseModel and must be allowed
+    class _BMPeekUnionDirect(BaseModel):
+        x: Annotated[int, _FixedRef(), _PeekUnionReturnMine(), Field(ge=1)]
+
+    assert _BMPeekUnionDirect.model_validate({'x': 5}).x == 5
+
+    class _SMPeekUnionDirect(SQLModelBase):
+        x: Annotated[int, _FixedRef(), _PeekUnionReturnMine(), Field(ge=1)]
+
+    assert _SMPeekUnionDirect.model_validate({'x': 5}).x == 5
+
+    # 1c (FN): U -> FixedRef -> PeekIntReturnMine -> AfterValidator -> ge=1 must still be rejected
+    with pytest.raises(TypeError, match=r'_BadPeekIntAfter\.x attaches the constraint'):
+        class _BadPeekIntAfter(SQLModelBase):
+            x: Annotated[_Final14Union, _FixedRef(), _PeekIntReturnMine(), AfterValidator(lambda v: v), Field(ge=1)]
+
+    # 1d (FP): int -> FixedRef -> PeekUnionReturnMine -> AfterValidator -> ge=1 is valid on BaseModel and must be allowed
+    class _BMPeekUnionAfter(BaseModel):
+        x: Annotated[int, _FixedRef(), _PeekUnionReturnMine(), AfterValidator(lambda v: v), Field(ge=1)]
+
+    assert _BMPeekUnionAfter.model_validate({'x': 5}).x == 5
+
+    class _SMPeekUnionAfter(SQLModelBase):
+        x: Annotated[int, _FixedRef(), _PeekUnionReturnMine(), AfterValidator(lambda v: v), Field(ge=1)]
+
+    assert _SMPeekUnionAfter.model_validate({'x': 5}).x == 5
+
+
+def test_final14_r3_meaning_and_observe_guards() -> None:
+    """Final14 R3 guards: kills recorded/_observe, _frozen/_observe, _observe-no-overwrite mutations, plus dual-constrained, alternating 3-slot, and mutate-restore refs."""
+    class _FixedRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref='final14-r3-guard-ref')
+
+    # 1. Copy-then-before inside one hook (kills dropping recorded's `_observe`)
+    class _CopyAndBefore:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler(source).copy())
+
+    class _SMCopyBefore(SQLModelBase):
+        x: tuple[
+            Annotated[int, _FixedRef(), _CopyAndBefore(), Field(ge=1)],
+            Annotated[_Final14Union, _FixedRef()],
+        ]
+
+    assert _SMCopyBefore.model_validate({'x': (5, 2)}).x == (5, 2)
+
+    # 2. Obtain ref, peek union overwriting same ref, then wrap original ref in before (kills dropping `_frozen`'s `_observe` AND kills `_observe` overwriting existing records)
+    class _PeekUnionWrapBefore:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            _ = handler.generate_schema(Annotated[_Final14Union, _FixedRef()])
+            return core_schema.no_info_before_validator_function(lambda v: v, inner)
+
+    class _BMPeekWrapBefore(BaseModel):
+        x: Annotated[int, _FixedRef(), _PeekUnionWrapBefore(), Field(ge=1)]
+
+    assert _BMPeekWrapBefore.model_validate({'x': 5}).x == 5
+
+    class _SMPeekWrapBefore(SQLModelBase):
+        x: Annotated[int, _FixedRef(), _PeekUnionWrapBefore(), Field(ge=1)]
+
+    assert _SMPeekWrapBefore.model_validate({'x': 5}).x == 5
+
+    # 3. Both positions constrained + wrapped; 3 positions alternating U / int / U and int / U / int
+    class _SMBothConstrained(SQLModelBase):
+        x: tuple[
+            Annotated[int, _FixedRef(), BeforeValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _FixedRef(), BeforeValidator(lambda v: v), Field(le=10)],
+        ]
+
+    assert _SMBothConstrained.model_validate({'x': (5, 5)}).x == (5, 5)
+
+    class _SMAltOk(SQLModelBase):
+        x: tuple[
+            Annotated[_Final14Union, _FixedRef()],
+            Annotated[int, _FixedRef(), BeforeValidator(lambda v: v), Field(ge=1)],
+            Annotated[_Final14Union, _FixedRef()],
+        ]
+
+    assert _SMAltOk.model_validate({'x': (1, 5, 2)}).x == (1, 5, 2)
+
+    with pytest.raises(TypeError, match=r'_BadAltMid\.x attaches the constraint'):
+        class _BadAltMid(SQLModelBase):
+            x: tuple[
+                Annotated[int, _FixedRef()],
+                Annotated[_Final14Union, _FixedRef(), BeforeValidator(lambda v: v), Field(ge=1)],
+                Annotated[int, _FixedRef()],
+            ]
+
+    # 4. Mutate schema_ref then restore original ref in same hook
+    class _MutateThenRestore:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            plain_ref = handler.generate_schema(_Final14PlainInt)
+            assert plain_ref['type'] == 'definition-ref'
+            inner = handler(source)
+            assert inner['type'] == 'definition-ref'
+            orig = inner['schema_ref']
+            inner['schema_ref'] = plain_ref['schema_ref']
+            inner['schema_ref'] = orig
+            return inner
+
+    class _SMRestoreOk(SQLModelBase):
+        x: Annotated[_Final14PlainInt, _MutateThenRestore(), Field(ge=1)]
+
+    assert _SMRestoreOk.model_validate({'x': 5}).x == 5
+
+    with pytest.raises(TypeError, match=r'_BadRestoreUnion\.x attaches the constraint'):
+        class _BadRestoreUnion(SQLModelBase):
+            x: Annotated[_Final14Union, _MutateThenRestore(), Field(ge=1)]
+
+
+
 
 
 
