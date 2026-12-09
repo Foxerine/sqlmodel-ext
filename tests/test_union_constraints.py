@@ -175,6 +175,7 @@ type _Final5MutA = int | list[_Final5MutB]
 type _Final5MutB = str | list[Annotated[_Final5MutA, Field(ge=1)]]
 type _Final5RecOptConstrained = list[Annotated[_Final5RecOptConstrained, Field(min_length=1)]] | None
 type _Final5RecNullableWrap = int | list[Annotated[_Final5RecNullableWrap | None, Field(ge=1)]]
+type _Final5NonUnionRec = list[Annotated[_Final5NonUnionRec, Field(min_length=1)]]
 type _Final5UnresNullableAlias = Annotated[
     Union['_Final5NeverDefined', None],  # pyright: ignore[reportUndefinedVariable]
     PlainSerializer(lambda v: v),
@@ -1909,6 +1910,37 @@ def test_final5_b1_recursive_alias_back_edge_constraint_rejected() -> None:
     with pytest.raises(TypeError):
         class _BadRecNullableWrap(SQLModelBase):
             x: _Final5RecNullableWrap
+
+    # Non-union recursive alias with back-edge constraint stays allowed
+    class _GoodNonUnionRec(SQLModelBase):
+        x: _Final5NonUnionRec
+
+    assert _GoodNonUnionRec(x=[]).x == []
+    with pytest.raises(ValidationError):
+        _GoodNonUnionRec(x=[[]])
+
+
+def test_final5_b2_unexpected_exception_resets_model_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B2-3: any unexpected exception escaping __pydantic_on_complete__ must still reset model state."""
+    import sqlmodel_ext.base as base_mod
+
+    class _DefModel(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
+        x: int
+
+    def _boom(*_args: Any, **_kwargs: Any) -> list[tuple[Any, list[str]]]:
+        raise RuntimeError('injected check failure')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(base_mod, '_union_level_constraints', _boom)
+        with pytest.raises(RuntimeError, match='injected check failure'):
+            _DefModel(x=1)
+        assert _DefModel.__pydantic_complete__ is False
+        with pytest.raises(RuntimeError, match='injected check failure'):
+            _DefModel(x=1)
+
+    assert _DefModel(x=1).x == 1
+    assert _DefModel.__pydantic_complete__ is True
 
 
 def test_final5_b2_stays_nullable_in_non_schema_and_plain_validator_positions() -> None:
