@@ -169,6 +169,17 @@ _Final4UStrBad = te.TypeVar('_Final4UStrBad', default='bool | int')
 _Final4StrBadDef = te.TypeAliasType(
     '_Final4StrBadDef', Annotated[_Final4UStrBad, Field(ge=10)], type_params=(_Final4T1, _Final4UStrBad),
 )
+type _Final5RecConstrained = int | list[Annotated[_Final5RecConstrained, Field(ge=1)]]
+type _Final5RecGenericConstrained[T] = T | list[Annotated[_Final5RecGenericConstrained[T], Field(ge=1)]]
+type _Final5MutA = int | list[_Final5MutB]
+type _Final5MutB = str | list[Annotated[_Final5MutA, Field(ge=1)]]
+type _Final5RecOptConstrained = list[Annotated[_Final5RecOptConstrained, Field(min_length=1)]] | None
+type _Final5RecNullableWrap = int | list[Annotated[_Final5RecNullableWrap | None, Field(ge=1)]]
+type _Final5UnresNullableAlias = Annotated[
+    Union['_Final5NeverDefined', None],  # pyright: ignore[reportUndefinedVariable]
+    PlainSerializer(lambda v: v),
+    Field(min_length=1),
+]
 
 
 class _Final3AutoRebuildModel(SQLModelBase):
@@ -1872,6 +1883,85 @@ def test_final4_b2_generic_alias_with_paramspec_and_pep696_default_collapse() ->
     with pytest.raises(TypeError):
         class _BadFinalUnion(SQLModelBase):
             x: Annotated[Final[bool | int], Field(ge=10)]
+
+
+# ==================== Final-review 5: B1/B2 repros ====================
+
+
+def test_final5_b1_recursive_alias_back_edge_constraint_rejected() -> None:
+    """B1: constraints attached to a union alias on its recursive / mutually recursive back-edge must still be rejected."""
+    with pytest.raises(TypeError):
+        class _BadRec(SQLModelBase):
+            x: _Final5RecConstrained
+
+    with pytest.raises(TypeError):
+        class _BadRecGeneric(SQLModelBase):
+            x: _Final5RecGenericConstrained[int]
+
+    with pytest.raises(TypeError):
+        class _BadMut(SQLModelBase):
+            x: _Final5MutA
+
+    with pytest.raises(TypeError):
+        class _BadRecOpt(SQLModelBase):
+            x: _Final5RecOptConstrained
+
+    with pytest.raises(TypeError):
+        class _BadRecNullableWrap(SQLModelBase):
+            x: _Final5RecNullableWrap
+
+
+def test_final5_b2_stays_nullable_in_non_schema_and_plain_validator_positions() -> None:
+    """B2: _stays_nullable must not crash with PydanticSchemaGenerationError / PydanticUndefinedAnnotation on valid BaseModel fields."""
+    class _CustomObj:
+        pass
+
+    T = TypeVar('T')
+
+    class _Opaque(Generic[T]):
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.any_schema()
+
+    class _GoodCallableCustom(SQLModelBase):
+        cb: Callable[..., Annotated[_CustomObj | None, PlainSerializer(lambda v: v), Field(min_length=1)]]
+
+    assert _GoodCallableCustom.__pydantic_complete__ is True
+    assert _GoodCallableCustom(cb=lambda: None).cb() is None
+
+    class _GoodOpaqueCustom(SQLModelBase):
+        x: _Opaque[Annotated[_CustomObj | None, PlainSerializer(lambda v: v), Field(min_length=1)]]
+
+    assert _GoodOpaqueCustom.__pydantic_complete__ is True
+    assert _GoodOpaqueCustom(x='ok').x == 'ok'
+
+    class _GoodCallableUnres(SQLModelBase):
+        cb: Callable[..., _Final5UnresNullableAlias]
+
+    assert _GoodCallableUnres.__pydantic_complete__ is True
+    assert _GoodCallableUnres(cb=lambda: None).cb() is None
+
+    class _GoodOpaqueUnres(SQLModelBase):
+        x: _Opaque[_Final5UnresNullableAlias]
+
+    assert _GoodOpaqueUnres.__pydantic_complete__ is True
+    assert _GoodOpaqueUnres(x='ok').x == 'ok'
+
+    class _GoodPlainValAfterConstraint(SQLModelBase):
+        x: Annotated[_CustomObj | None, PlainSerializer(lambda v: v), Field(min_length=1), PlainValidator(lambda v: v)]
+
+    assert _GoodPlainValAfterConstraint.__pydantic_complete__ is True
+    assert _GoodPlainValAfterConstraint(x=None).x is None
+
+    with pytest.raises(TypeError):
+        class _BadConstraintAfterPlainVal(SQLModelBase):
+            x: Annotated[
+                _CustomObj | None,
+                PlainSerializer(lambda v: v),
+                PlainValidator(lambda v: v),
+                Field(min_length=1),
+            ]
+
 
 
 
