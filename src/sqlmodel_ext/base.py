@@ -513,9 +513,18 @@ def _evaluated(annotation: Any, field: _Field) -> Any:
     fields; a type variable's bound, constraints and default, and the members
     of a union written inside them, are evaluated only when Pydantic generates
     their schema, in the namespace of that point (``field.ns_resolver``).
+
+    A reference that does not resolve there is returned as it is: Pydantic
+    completed the model, so it did not evaluate that reference either -- it
+    sits where Pydantic generates no schema (``Callable[..., 'X']``, the
+    arguments of an arbitrary type or of one with its own schema hook) -- and
+    the check treats it as an opaque type.
     """
     if isinstance(annotation, str | typing.ForwardRef):
-        return eval_type(annotation, *field.ns_resolver.types_namespace)
+        try:
+            return eval_type(annotation, *field.ns_resolver.types_namespace)
+        except NameError:
+            return annotation
     return annotation
 
 
@@ -596,7 +605,12 @@ def _expand_alias(annotation: Any, alias: typing_extensions.TypeAliasType, field
     :param alias: the ``TypeAliasType``
     :param field: the field being checked, with ``alias`` pushed on its resolver
     """
-    value = eval_type(alias.__value__, *field.ns_resolver.types_namespace)
+    try:
+        value = eval_type(alias.__value__, *field.ns_resolver.types_namespace)
+    except NameError:
+        # Not resolvable here, so not evaluated by Pydantic either (see ``_evaluated``); the walk
+        # evaluates the value's parts one by one, leaving the ones that do not resolve as they are.
+        value = alias.__value__
     # Declared with ``typing_extensions``' type-parameter classes; at runtime the parameters of both
     # kinds of alias are ``typing.TypeVar`` & co. (measured, 3.12 and 3.14), what the checks below test.
     params: tuple[Any, ...] = alias.__type_params__
@@ -731,8 +745,10 @@ def _union_level_constraints(
     ):
         # Pydantic evaluates a union's members before looking at them
         # (``_union_schema``); evaluated, they may make ``T | None`` or one type.
+        # Members that do not resolve stay as they are; the union is then looked at as it is.
         evaluated = TYPING_UNION[tuple(_evaluated(arg, field) for arg in get_args(annotation))]
-        return _union_level_constraints(evaluated, field, metadata, expanding)
+        if evaluated != annotation:
+            return _union_level_constraints(evaluated, field, metadata, expanding)
     alias = _alias_of(annotation)
     if alias is not None:
         # Compared by equality, so ``Tree[int]`` met again inside ``Tree[int]``
