@@ -5561,6 +5561,113 @@ def test_final14_r3_meaning_and_observe_guards() -> None:
             x: Annotated[_Final14Union, _MutateThenRestore(), Field(ge=1)]
 
 
+def test_final14_r4_made_validated_interleaving_guards() -> None:
+    """Final14 R4 guards: peek-nullable, freeze-then-peek, multi-constraint ge+le, and 3-stage overwrite matching BaseModel."""
+    class _MakeIntRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref='final14-r4-ref')
+
+    class _MakeNullRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.nullable_schema(core_schema.int_schema(), ref='final14-r4-ref')
+
+    class _PeekNullReturnMine:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            _ = handler.generate_schema(Annotated[int | None, _MakeNullRef()])
+            return inner
+
+    class _PeekUnionReturnMine:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            _ = handler.generate_schema(Annotated[_Final14Union, _MakeIntRef()])
+            return inner
+
+    class _PeekIntReturnMine:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            _ = handler.generate_schema(Annotated[int, _MakeIntRef()])
+            return inner
+
+    # 1. Peek nullable -> direct / AfterValidator / BeforeValidator: BaseModel crashes on None -> rejected
+    peek_null_cases: list[tuple[str, Any]] = [
+        ('direct', Annotated[int, _MakeIntRef(), _PeekNullReturnMine(), Field(ge=1)]),
+        ('after', Annotated[int, _MakeIntRef(), _PeekNullReturnMine(), AfterValidator(lambda v: v), Field(ge=1)]),
+        ('before', Annotated[int, _MakeIntRef(), _PeekNullReturnMine(), BeforeValidator(lambda v: v), Field(ge=1)]),
+    ]
+    for label, ann in peek_null_cases:
+        bm_cls = create_model(f'_BMPeekNull_{label}', x=(ann, ...))
+        with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+            _ = bm_cls.model_validate({'x': None})
+        with pytest.raises(TypeError, match=rf'_BadPeekNull_{label}\.x attaches the constraint'):
+            _ = type(f'_BadPeekNull_{label}', (SQLModelBase,), {'__annotations__': {'x': ann}})
+
+    # 2. Multiple constraints ge=1, le=10 + freeze-then-peek (bidirectional)
+    class _SMMultiOk(SQLModelBase):
+        x: Annotated[int, _MakeIntRef(), _PeekUnionReturnMine(), Field(ge=1), Field(le=10)]
+
+    assert _SMMultiOk.model_validate({'x': 5}).x == 5
+
+    with pytest.raises(TypeError, match=r'_BadMultiU\.x attaches the constraint'):
+        class _BadMultiU(SQLModelBase):
+            x: Annotated[_Final14Union, _MakeIntRef(), _PeekIntReturnMine(), Field(ge=1), Field(le=10)]
+
+    class _SMFreezeThenPeekOk(SQLModelBase):
+        x: Annotated[int, _MakeIntRef(), AfterValidator(lambda v: v), _PeekUnionReturnMine(), Field(ge=1)]
+
+    assert _SMFreezeThenPeekOk.model_validate({'x': 5}).x == 5
+
+    with pytest.raises(TypeError, match=r'_BadFreezeThenPeekU\.x attaches the constraint'):
+        class _BadFreezeThenPeekU(SQLModelBase):
+            x: Annotated[_Final14Union, _MakeIntRef(), AfterValidator(lambda v: v), _PeekIntReturnMine(), Field(ge=1)]
+
+    # 3. 3-stage overwrite: int -> peek-union(int) -> ge=1 -> later null allowed; int -> peek-null -> ge=1 -> later int rejected
+    class _BM3StageOk(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef(), _PeekUnionReturnMine(), Field(ge=1)],
+            Annotated[int | None, _MakeNullRef()],
+        ]
+
+    assert _BM3StageOk.model_validate({'x': (5, None)}).x == (5, None)
+
+    class _SM3StageOk(SQLModelBase):
+        x: tuple[
+            Annotated[int, _MakeIntRef(), _PeekUnionReturnMine(), Field(ge=1)],
+            Annotated[int | None, _MakeNullRef()],
+        ]
+
+    assert _SM3StageOk.model_validate({'x': (5, None)}).x == (5, None)
+
+    class _BM3StageBad(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef(), _PeekNullReturnMine(), Field(ge=1)],
+            Annotated[int, _MakeIntRef()],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BM3StageBad.model_validate({'x': (None, 5)})
+
+    with pytest.raises(TypeError, match=r'_Bad3Stage\.x attaches the constraint'):
+        class _Bad3Stage(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntRef(), _PeekNullReturnMine(), Field(ge=1)],
+                Annotated[int, _MakeIntRef()],
+            ]
+
+
+
 
 
 
