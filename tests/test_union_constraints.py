@@ -11,7 +11,7 @@ import types
 import typing
 from collections.abc import Callable, Iterator
 from decimal import Decimal
-from typing import Annotated, Any, Final, Generic, Literal, Self, TypeVar, Union
+from typing import Annotated, Any, Final, Generic, Literal, NewType, Self, TypeVar, Union
 
 import annotated_types as at
 import pydantic
@@ -39,6 +39,7 @@ from pydantic import (
     WrapSerializer,
     WrapValidator,
     create_model,
+    field_validator,
 )
 from pydantic import Field as PydanticField
 from pydantic.json_schema import SkipJsonSchema
@@ -180,6 +181,15 @@ type _Final5UnresNullableAlias = Annotated[
     Union['_Final5NeverDefined', None],  # pyright: ignore[reportUndefinedVariable]
     PlainSerializer(lambda v: v),
     Field(min_length=1),
+]
+type _Final6UnresLazyAlias = _Final6NeverDefined | int  # pyright: ignore[reportUndefinedVariable]
+type _Final6CbBound[T: _Final6NeverDefined] = Callable[[T], T]  # pyright: ignore[reportUndefinedVariable]
+type _Final6CbConstr[T: (_Final6NeverDefined, int)] = Callable[[T], T]  # pyright: ignore[reportUndefinedVariable]
+type _Final6CbStaysBound[T: _Final6NeverDefined] = Callable[  # pyright: ignore[reportUndefinedVariable]
+    ..., Annotated[T | None, PlainSerializer(lambda v: v), Field(min_length=1)]
+]
+type _Final6CbStaysConstr[T: (_Final6NeverDefined, int)] = Callable[  # pyright: ignore[reportUndefinedVariable]
+    ..., Annotated[T | None, PlainSerializer(lambda v: v), Field(min_length=1)]
 ]
 
 
@@ -1993,6 +2003,163 @@ def test_final5_b2_stays_nullable_in_non_schema_and_plain_validator_positions() 
                 PlainValidator(lambda v: v),
                 Field(min_length=1),
             ]
+
+
+# ==================== Final-review 6: supplemental coverage & B1 repros ====================
+
+
+def test_final6_supplemental_coverage() -> None:
+    """Supplemental coverage: partial=True from RHS Field(ge, alias), Predicate before ge on T|None, @field_validator(mode='before'), NewType wrapping union alias, no zombie table in metadata on rejected table=True."""
+    # 1. partial=True from RHS Field(ge=1, alias='a') on int | None
+    class _RhsOptBase(SQLModelBase):
+        x: int | None = Field(default=None, ge=1, alias='a')
+
+    class _RhsOptPatch(_RhsOptBase, partial=True):
+        pass
+
+    assert _RhsOptPatch().x is Unset
+    assert _RhsOptPatch(a=None).x is None
+    assert _RhsOptPatch(a=5).x == 5
+    with pytest.raises(ValidationError):
+        _RhsOptPatch(a=0)
+
+    # 2. annotated_types.Predicate before constraint on T | None stays nullable in Pydantic
+    class _PredBeforeGe(SQLModelBase):
+        x: Annotated[int | None, at.Predicate(lambda v: v > 0), Field(ge=1)] = None
+
+    assert _PredBeforeGe(x=None).x is None
+    assert _PredBeforeGe(x=3).x == 3
+    with pytest.raises(ValidationError):
+        _PredBeforeGe(x=0)
+
+    # 3. @field_validator(mode='before') runs outside field_info.metadata; T | None + constraint stays allowed
+    class _BeforeDeco(SQLModelBase):
+        x: Annotated[int | None, Field(ge=1)] = None
+
+        @field_validator('x', mode='before')
+        @classmethod
+        def _passthrough(cls, v: Any) -> Any:
+            return v
+
+    assert _BeforeDeco(x=None).x is None
+    assert _BeforeDeco(x=2).x == 2
+
+    # 4. NewType wrapping a PEP 695 union alias + constraint is rejected (matches BaseModel bare TypeError on None)
+    _NOpt = NewType('_Final6NOpt', _NullableIntAlias)
+    with pytest.raises(TypeError):
+        class _BadNewTypeUnionAlias(SQLModelBase):
+            x: Annotated[_NOpt, Field(ge=1)]
+
+    # 5. Rejected table=True model must not leave a zombie Table in SQLModel.metadata
+    before_tables = set(SQLModel.metadata.tables.keys())
+    with pytest.raises(TypeError):
+        class _BadTableZombie(SQLModelBase, table=True):
+            __tablename__ = 'uc_f6_bad_table_zombie'
+            id: int = Field(primary_key=True)
+            x: Annotated[bool | int, Field(ge=10)] = Field(sa_type=JSON)
+    assert set(SQLModel.metadata.tables.keys()) == before_tables
+
+
+def test_final6_b1_lazy_pep695_alias_and_typevar_in_non_schema_positions() -> None:
+    """B1: unquoted PEP 695 lazy type aliases and lazy TypeVars in non-schema positions (Callable / opaque generic) complete on BaseModel and must not crash SQLModelBase with NameError."""
+    T = TypeVar('T')
+
+    class _Opaque(Generic[T]):
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.any_schema()
+
+    class _BmLazy(BaseModel):
+        cb1: Callable[..., _Final6UnresLazyAlias]
+        cb2: Callable[..., _Final6UnresLazyAlias | str]
+        cb3: Callable[..., Annotated[_Final6UnresLazyAlias, PydanticField(ge=1)]]
+        op: _Opaque[_Final6UnresLazyAlias]
+        tv_b: _Final6CbBound
+        tv_c: _Final6CbConstr
+
+    assert _BmLazy.__pydantic_complete__ is True
+
+    class _SmLazyAlias(SQLModelBase):
+        cb1: Callable[..., _Final6UnresLazyAlias]
+        cb2: Callable[..., _Final6UnresLazyAlias | str]
+        cb3: Callable[..., Annotated[_Final6UnresLazyAlias, Field(ge=1)]]
+        op: _Opaque[_Final6UnresLazyAlias]
+
+    assert _SmLazyAlias.__pydantic_complete__ is True
+    assert _SmLazyAlias(cb1=lambda: 1, cb2=lambda: 'a', cb3=lambda: 2, op='ok').op == 'ok'
+
+    class _SmLazyTV(SQLModelBase):
+        tv_b: _Final6CbBound
+        tv_c: _Final6CbConstr
+
+    assert _SmLazyTV.__pydantic_complete__ is True
+    assert _SmLazyTV(tv_b=lambda x: x, tv_c=lambda x: x).tv_b(1) == 1
+
+    if sys.version_info >= (3, 13):
+        ns: dict[str, Any] = {'BaseModel': BaseModel, 'SQLModelBase': SQLModelBase, 'Callable': Callable}
+        exec(
+            'type _F6CbDef[T = _F6NeverDef313] = Callable[[T], T]\n'
+            'class _BmDef(BaseModel):\n'
+            '    cb: _F6CbDef\n'
+            'assert _BmDef.__pydantic_complete__ is True\n'
+            'class _SmDef(SQLModelBase):\n'
+            '    cb: _F6CbDef\n'
+            'assert _SmDef.__pydantic_complete__ is True\n',
+            ns,
+        )
+
+
+def test_final6_b1_stays_nullable_lazy_typevar_and_typevartuple_in_non_schema_positions() -> None:
+    """B1: _stays_nullable must not crash with raw NameError (lazy PEP 695/696 TypeVar) or TypeError (TypeVarTuple alias) in non-schema positions where BaseModel completes."""
+    T = TypeVar('T')
+
+    class _Opaque(Generic[T]):
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.any_schema()
+
+    class _BmStays(BaseModel):
+        tv_b: _Final6CbStaysBound
+        tv_c: _Final6CbStaysConstr
+        ts_cb: Callable[..., Annotated[_Final4WithTs[int, str, float] | None, PlainSerializer(lambda v: v), PydanticField(min_length=1)]]
+        ts_op: _Opaque[Annotated[_Final4WithTs[int, str, float] | None, PlainSerializer(lambda v: v), PydanticField(min_length=1)]]
+
+    assert _BmStays.__pydantic_complete__ is True
+
+    class _SmStaysTV(SQLModelBase):
+        tv_b: _Final6CbStaysBound
+        tv_c: _Final6CbStaysConstr
+
+    assert _SmStaysTV.__pydantic_complete__ is True
+    assert _SmStaysTV(tv_b=lambda: None, tv_c=lambda: None).tv_b() is None
+
+    class _SmStaysTs(SQLModelBase):
+        ts_cb: Callable[..., Annotated[_Final4WithTs[int, str, float] | None, PlainSerializer(lambda v: v), Field(min_length=1)]]
+        ts_op: _Opaque[Annotated[_Final4WithTs[int, str, float] | None, PlainSerializer(lambda v: v), Field(min_length=1)]]
+
+    assert _SmStaysTs.__pydantic_complete__ is True
+    assert _SmStaysTs(ts_cb=lambda: None, ts_op='ok').ts_op == 'ok'
+
+    if sys.version_info >= (3, 13):
+        ns: dict[str, Any] = {
+            'BaseModel': BaseModel,
+            'SQLModelBase': SQLModelBase,
+            'Callable': Callable,
+            'Annotated': Annotated,
+            'PlainSerializer': PlainSerializer,
+            'Field': Field,
+        }
+        exec(
+            'type _F6CbStaysDef[T = _F6NeverDef313b] = Callable[..., Annotated[T | None, PlainSerializer(lambda v: v), Field(min_length=1)]]\n'
+            'class _BmStaysDef(BaseModel):\n'
+            '    cb: _F6CbStaysDef\n'
+            'assert _BmStaysDef.__pydantic_complete__ is True\n'
+            'class _SmStaysDef(SQLModelBase):\n'
+            '    cb: _F6CbStaysDef\n'
+            'assert _SmStaysDef.__pydantic_complete__ is True\n',
+            ns,
+        )
+
 
 
 
