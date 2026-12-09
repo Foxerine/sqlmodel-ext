@@ -6081,3 +6081,174 @@ def test_final15_r2_inplace_mutation_and_recursive_guards() -> None:
             x: Annotated[_Final15MutA, _MutateRecToInt(), Field(ge=1)]
 
 
+type _Final15RawSize = int | str
+type _Final15RecInt = list[_Final15RecInt] | int
+
+
+def test_final15_r3_b1_non_source_union_alias_in_after_or_chain_not_false_positive() -> None:
+    """R3-B1: ByteSize-style hooks on a single type parsing a union alias (not obtained for source) must not be falsely rejected."""
+    class _ParseSizeAlias:
+        def __get_pydantic_core_schema__(
+            self, _source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: int(v),
+                handler.generate_schema(_Final15RawSize),
+            )
+
+    class _ChainParseAlias:
+        def __get_pydantic_core_schema__(
+            self, _source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.chain_schema([
+                handler.generate_schema(_Final15RawSize),
+                core_schema.no_info_plain_validator_function(lambda v: int(v)),
+            ])
+
+    # 1. after(to_int, generate_schema(RawSize)) on `int` (same pattern as ByteSize, using a type alias)
+    class _BMParseAlias(BaseModel):
+        x: Annotated[int, _ParseSizeAlias(), Field(ge=1)]
+
+    assert _BMParseAlias.model_validate({'x': '42'}).x == 42
+    with pytest.raises(ValidationError):
+        _ = _BMParseAlias.model_validate({'x': '0'})
+
+    class _SMParseAlias(SQLModelBase):
+        x: Annotated[int, _ParseSizeAlias(), Field(ge=1)]
+
+    assert _SMParseAlias.model_validate({'x': '42'}).x == 42
+
+    # 2. chain([generate_schema(RawSize), plain(to_int)]) on `int`
+    class _BMChainAlias(BaseModel):
+        x: Annotated[int, _ChainParseAlias(), Field(ge=1)]
+
+    assert _BMChainAlias.model_validate({'x': '42'}).x == 42
+
+    class _SMChainAlias(SQLModelBase):
+        x: Annotated[int, _ChainParseAlias(), Field(ge=1)]
+
+    assert _SMChainAlias.model_validate({'x': '42'}).x == 42
+
+
+def test_final15_r3_live_ref_nested_nullable_and_recursive_guards() -> None:
+    """R3 guards: live ref nested in after(before)/json-or-python, under hook nullable with later nullable/union, and recursive alias."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    class _MakeNullRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.nullable_schema(core_schema.int_schema(), ref=self._ref)
+
+    class _JopWrap:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.json_or_python_schema(json_schema=handler(source), python_schema=core_schema.int_schema())
+
+    class _NullAfterBeforeWrap:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.no_info_after_validator_function(
+                    lambda v: v,
+                    core_schema.no_info_before_validator_function(lambda v: None if v == 'null' else v, s),
+                )
+            )
+
+    class _NullAfterWrap:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(core_schema.no_info_after_validator_function(lambda v: v, handler(source)))
+
+    # 1. Nested after(before(ref)) + later union overwrite
+    class _BMNested(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-r3-ab'), BeforeValidator(lambda v: v), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r3-ab')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMNested.model_validate({'x': ('abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SMNested\.x attaches the constraint'):
+        class _SMNested(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntRef('f15-r3-ab'), BeforeValidator(lambda v: v), AfterValidator(lambda v: v), Field(ge=1)],
+                Annotated[int, _MakeUnionRef('f15-r3-ab')],
+            ]
+
+    # 2. json-or-python keeping live ref + later union overwrite
+    class _BMJop(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-r3-jop'), _JopWrap(), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r3-jop')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMJop.model_validate_json('{"x": ["abc", "abc"]}')
+
+    with pytest.raises(TypeError, match=r'_SMJop\.x attaches the constraint'):
+        class _SMJop(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntRef('f15-r3-jop'), _JopWrap(), Field(ge=1)],
+                Annotated[int, _MakeUnionRef('f15-r3-jop')],
+            ]
+
+    # 3. Hook's nullable wrapping live ref + later nullable overwrite (_keeps_none True -> bare TypeError)
+    class _BMNullAfter(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-r3-na'), _NullAfterBeforeWrap(), Field(ge=1)],
+            Annotated[int, _MakeNullRef('f15-r3-na')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMNullAfter.model_validate({'x': ('null', None)})
+
+    with pytest.raises(TypeError, match=r'_SMNullAfter\.x attaches the constraint'):
+        class _SMNullAfter(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntRef('f15-r3-na'), _NullAfterBeforeWrap(), Field(ge=1)],
+                Annotated[int, _MakeNullRef('f15-r3-na')],
+            ]
+
+    # 4. Hook's nullable wrapping live ref + later union overwrite (non_null part is still union)
+    with pytest.raises(TypeError, match=r'_SMNullUnion\.x attaches the constraint'):
+        class _SMNullUnion(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntRef('f15-r3-nu'), _NullAfterWrap(), Field(ge=1)],
+                Annotated[int, _MakeUnionRef('f15-r3-nu')],
+            ]
+
+    # 5. Live ref pointing to recursive union alias inside AfterValidator
+    with pytest.raises(TypeError, match=r'_SMRecAfter\.x attaches the constraint'):
+        class _SMRecAfter(SQLModelBase):
+            x: Annotated[_Final15RecInt, AfterValidator(lambda v: v), Field(ge=1)]
+
+
+
