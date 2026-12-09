@@ -29,6 +29,7 @@ from pydantic import (
     BeforeValidator,
     ByteSize,
     Discriminator,
+    FailFast,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
     Json,
@@ -3786,7 +3787,217 @@ def test_final9_r2_b2_resolve_ref_schema_subpart_and_copy_rejected() -> None:
         _ = _GoodR2B2PlainInt(a=0, b=10)
 
 
+def test_final10_supplemental_guards() -> None:
+    """Final10 supplemental guards: SkipValidation, FailFast, SecretStr/ByteSize, serializer return_type, defer_build nesting, table outer Annotated."""
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadSkipUnion(SQLModelBase):
+            x: Annotated[SkipValidation[int | str], Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadSkipNullable(SQLModelBase):
+            x: Annotated[SkipValidation[int | None], Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadPlainSerRet(SQLModelBase):
+            x: Annotated[int, PlainSerializer(lambda v: v, return_type=Annotated[bool | int, Field(ge=10)])]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadFieldSerRet(SQLModelBase):
+            x: int
+
+            @field_serializer('x', return_type=Annotated[bool | int, Field(ge=10)])
+            def _ser_x(self, v: int) -> Any:
+                return v
+
+    class _DeferredBadChild(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, Field(ge=10)]
+
+    assert _DeferredBadChild.__pydantic_complete__ is False
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _EagerParentOfDeferred(SQLModelBase):
+            child: _DeferredBadChild
+    assert _DeferredBadChild.__pydantic_complete__ is False
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        _ = _DeferredBadChild(x=10)
+
+    class _GoodBuiltins(SQLModelBase):
+        a: Annotated[SecretStr | None, Field(min_length=1)] = None
+        b: Annotated[ByteSize | None, Field(ge=1)] = None
+        c: Annotated[list[int] | None, FailFast(), Field(min_length=1)] = None
+
+    assert _GoodBuiltins(a=None, b=None, c=None).a is None
+    assert _GoodBuiltins(a=SecretStr('ok'), b=ByteSize(4), c=[1]).b == 4
+
+    class _GoodTableOuterAnnotatedUnion(SQLModelBase, table=True, table_name='uc_final10_outer_ann_union'):
+        id: int | None = Field(default=None, primary_key=True)
+        payload: Annotated[int | str, Field(sa_type=JSON)]
+
+    assert _GoodTableOuterAnnotatedUnion.model_validate({'payload': 'hi'}).payload == 'hi'
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadTableOuterAnnotatedUnion(SQLModelBase, table=True, table_name='uc_final10_outer_ann_union_bad'):
+            id: int | None = Field(default=None, primary_key=True)
+            payload: Annotated[int | str, Field(sa_type=JSON, ge=10)]
 
 
+def test_final10_b1_in_place_mutation_of_inner_union_inside_nullable_rejected() -> None:
+    """Final10 B1: mutating s['schema'] in place (same dict id) inside an unchanged outer nullable must still be rejected."""
+    class _MutateInnerInPlaceToAfter:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            s: Any = handler(source)
+            inner_copy = s['schema'].copy()
+            s['schema'].clear()
+            s['schema'].update(core_schema.no_info_after_validator_function(lambda v: v, inner_copy))
+            return s
 
+    class _MutateInnerUnionToIntInPlace:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            s: Any = handler(source)
+            s['schema'].clear()
+            s['schema'].update(core_schema.int_schema())
+            return s
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB1InnerAfter(SQLModelBase):
+            x: Annotated[int | str | None, _MutateInnerInPlaceToAfter(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB1InnerCollapsed(SQLModelBase):
+            x: Annotated[int | str | None, _MutateInnerUnionToIntInPlace(), Field(ge=1)]
+
+    # Non-FP control: mutating int inside int | None to function-after(int) stays allowed
+    class _GoodB1NullableInt(SQLModelBase):
+        x: Annotated[int | None, _MutateInnerInPlaceToAfter(), Field(ge=1)] = None
+
+    assert _GoodB1NullableInt(x=None).x is None
+    assert _GoodB1NullableInt(x=5).x == 5
+    with pytest.raises(ValidationError):
+        _ = _GoodB1NullableInt(x=0)
+
+
+def test_final10_b2_ref_hook_resolved_into_nullable_or_unpacked_rejected() -> None:
+    """Final10 B2: a hook returning a schema with ref must keep its derivation on the stored definition too."""
+    class _RefAfterHook:
+        def __init__(self, ref_name: str) -> None:
+            self._ref_name = ref_name
+
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            return core_schema.no_info_after_validator_function(
+                lambda v: v, handler(source), ref=self._ref_name,
+            )
+
+    class _NullableResolveHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'resolve_ref_schema'):
+                return core_schema.int_schema()
+            return core_schema.nullable_schema(handler.resolve_ref_schema(handler(source)))
+
+    class _PopRefResolveHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'resolve_ref_schema'):
+                return core_schema.int_schema()
+            resolved: Any = handler.resolve_ref_schema(handler(source))
+            resolved.pop('ref', None)
+            return resolved
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB2NullableResolve(SQLModelBase):
+            x: Annotated[int | str, _RefAfterHook('final10_b2_ref_1'), _NullableResolveHook(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB2PopRefResolve(SQLModelBase):
+            x: Annotated[int | str, _RefAfterHook('final10_b2_ref_2'), _PopRefResolveHook(), Field(ge=1)]
+
+    # Non-FP control: same hooks on plain int stay allowed
+    class _GoodB2PlainInt(SQLModelBase):
+        a: Annotated[int, _RefAfterHook('final10_b2_ref_ok1'), _NullableResolveHook(), Field(ge=1)] = 5
+        b: Annotated[int, _RefAfterHook('final10_b2_ref_ok2'), _PopRefResolveHook(), Field(ge=1)] = 5
+
+    assert _GoodB2PlainInt(a=10, b=10).a == 10
+    with pytest.raises(ValidationError):
+        _ = _GoodB2PlainInt(a=0, b=10)
+
+
+def test_final10_b3_nullable_wrapping_copied_obtained_nullable_rejected() -> None:
+    """Final10 B3: nullable(wrap(s.copy())) / nullable(wrap(deepcopy(s))) on T | None or nullable alias must be rejected."""
+    class _WrapCopyInNullable:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            s = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.no_info_wrap_validator_function(
+                    lambda v, nxt: nxt(None if v == 'empty' else v),
+                    s.copy(),
+                ),
+            )
+
+    class _WrapDeepCopyInNullable:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            s = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.no_info_wrap_validator_function(
+                    lambda v, nxt: nxt(None if v == 'empty' else v),
+                    copy.deepcopy(s),
+                ),
+            )
+
+    class _DirectDeepCopy:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            return copy.deepcopy(handler(source))
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB3ShallowCopy(SQLModelBase):
+            x: Annotated[int | None, _WrapCopyInNullable(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB3DeepCopy(SQLModelBase):
+            x: Annotated[int | None, _WrapDeepCopyInNullable(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB3AliasShallowCopy(SQLModelBase):
+            x: Annotated[_Final9NullInt, _WrapCopyInNullable(), Field(ge=1)]
+
+    # Non-FP control: returning deepcopy(handler(source)) directly keeps outer nullable over int
+    class _GoodB3DirectDeepCopy(SQLModelBase):
+        x: Annotated[int | None, _DirectDeepCopy(), Field(ge=1)] = None
+
+    assert _GoodB3DirectDeepCopy(x=None).x is None
+    assert _GoodB3DirectDeepCopy(x=5).x == 5
+    with pytest.raises(ValidationError):
+        _ = _GoodB3DirectDeepCopy(x=0)
+
+
+def test_final10_b4_pydantic_extra_union_constraint_rejected() -> None:
+    """Final10 B4: typed __pydantic_extra__ with extra='allow' must be checked for union-level constraints."""
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB4ExtraPattern(SQLModelBase):
+            model_config = SQLModelExtConfig(extra='allow')
+            __pydantic_extra__: dict[str, Annotated[str | int, PydanticField(pattern='^a')]]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB4ExtraGe(SQLModelBase):
+            model_config = SQLModelExtConfig(extra='allow')
+            __pydantic_extra__: dict[str, Annotated[bool | int, Field(ge=10)]]
+
+    # Non-FP control: nullable single-member constraint on __pydantic_extra__ stays allowed
+    class _GoodB4ExtraNullable(SQLModelBase):
+        model_config = SQLModelExtConfig(extra='allow')
+        __pydantic_extra__: dict[str, Annotated[int | None, Field(ge=1)]]
+
+    good = _GoodB4ExtraNullable.model_validate({'a': None, 'b': 5})
+    assert good.model_extra == {'a': None, 'b': 5}
+    with pytest.raises(ValidationError):
+        _ = _GoodB4ExtraNullable.model_validate({'b': 0})
 
