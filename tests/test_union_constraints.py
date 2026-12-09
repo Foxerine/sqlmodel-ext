@@ -3017,13 +3017,221 @@ class InnerConfigModel(BaseModel):
             x: Annotated[bool | int | None, _NullableBeforeInner(), Field(ge=10)] = None
 
 
+# ==================== Final-review-8: supplemental guards & B1-B4 repros ====================
 
 
+def test_final8_supplemental_guards() -> None:
+    """Supplemental guards: all exported field_types, omitted_sentinel, Json[T|None], table metadata cleanliness, defer_build plain BaseModel."""
+    import sqlmodel_ext.field_types as ft
+
+    # 1. Every exported Annotated / TypeAliasType field type works bare, nullable, Unset, Unset | None, and partial=True
+    checked_count = 0
+    for attr_name in dir(ft):
+        if attr_name.startswith('_'):
+            continue
+        alias_obj: Any = getattr(ft, attr_name)
+        if not (typing.get_origin(alias_obj) is Annotated or isinstance(alias_obj, typing.TypeAliasType)):
+            continue
+        checked_count += 1
+        variants: tuple[Any, ...] = (alias_obj, alias_obj | None, Unset | alias_obj, Unset | alias_obj | None)
+        for variant in variants:
+            base_cls = create_model(f'_F8FT_{attr_name}', __base__=SQLModelBase, x=(variant, ...))
+            assert base_cls.__pydantic_complete__ is True
+        bare_ann: Any = alias_obj
+        bare_cls = create_model(f'_F8FTBase_{attr_name}', __base__=SQLModelBase, x=(bare_ann, ...))
+        partial_cls = type(f'_F8FTPartial_{attr_name}', (bare_cls,), {}, partial=True)
+        assert partial_cls.__pydantic_complete__ is True
+    assert checked_count >= 80
+
+    # 2. omitted_sentinel=True + partial=True allowed; union-level Unset constraint still rejected
+    class _OSBase(SQLModelBase):
+        a: Annotated[int, Field(ge=1)]
+        b: Annotated[str | None, Field(min_length=1)] = None
+
+    class _OSPatch(_OSBase, partial=True):
+        model_config = SQLModelExtConfig(omitted_sentinel=True)
+
+    inst = _OSPatch.model_validate({'a': '__omitted__', 'b': None})
+    assert inst.a is Unset
+    assert inst.b is None
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _OSBad(SQLModelBase):
+            model_config = SQLModelExtConfig(omitted_sentinel=True)
+            a: Annotated[Unset | int, Field(ge=1)] = Unset
+
+    # 3. Json[int | None] + ge rejected (runtime TypeError on null); Json[int] | None + ge allowed
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadJsonNullable(SQLModelBase):
+            x: Annotated[Json[int | None], Field(ge=1)]
+
+    class _GoodJsonNullable(SQLModelBase):
+        x: Annotated[Json[int] | None, Field(ge=1)] = None
+
+    assert _GoodJsonNullable(x=None).x is None
+    assert _GoodJsonNullable.model_validate({'x': '5'}).x == 5
+
+    # 4. Rejected table=True does not leak into SQLModel.metadata.tables; inherited multi-member union keeps both branches
+    tables_before = set(SQLModel.metadata.tables.keys())
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _F8BadTableNoLeak(SQLModelBase, table=True):
+            id: int | None = Field(default=None, primary_key=True)
+            x: Annotated[bool | int, Field(ge=1)] = Field(sa_type=JSON)
+    assert set(SQLModel.metadata.tables.keys()) == tables_before
+
+    class _MultiUnionBase(SQLModelBase):
+        a: Str64 | int = Field(sa_type=JSON)
+
+    class _F8MultiUnionInherited(_MultiUnionBase, table=True):
+        id: int | None = Field(default=None, primary_key=True)
+
+    assert _F8MultiUnionInherited.model_validate({'a': 'hello'}).a == 'hello'
+    assert _F8MultiUnionInherited.model_validate({'a': 42}).a == 42
+
+    # 5. Plain defer_build BaseModel referenced by valid SQLModelBase is not mutated to complete
+    class _PlainDefer(BaseModel):
+        model_config = {'defer_build': True}
+        x: Annotated[int, Field(ge=1)]
+
+    class _RefPlainDefer(SQLModelBase):
+        p: _PlainDefer
+
+    assert _RefPlainDefer.__pydantic_complete__ is True
+    assert _PlainDefer.__pydantic_complete__ is False
 
 
+def test_final8_b1_hook_definition_ref_and_default_union_or_nullable_rejected() -> None:
+    """Final8 B1 repro: hook returning definition-ref or default over union/nullable must not be masked by derivation."""
+    class _MakeNullableRefHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(handler(source), ref='f8_b1_nullable_ref')
+
+    class _MakeUnionRefHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.bool_schema(), handler(source)], ref='f8_b1_union_ref')
+
+    class _MakeDefaultNullableHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.with_default_schema(core_schema.nullable_schema(handler(source)), default=None)
+
+    class _MakeDefaultUnionHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.with_default_schema(
+                core_schema.union_schema([core_schema.bool_schema(), handler(source)]),
+                default=10,
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullableRef(SQLModelBase):
+            x: Annotated[int, _MakeNullableRefHook(), Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadUnionRef(SQLModelBase):
+            x: Annotated[int, _MakeUnionRefHook(), Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadDefaultNullable(SQLModelBase):
+            x: Annotated[int, _MakeDefaultNullableHook(), Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadDefaultUnion(SQLModelBase):
+            x: Annotated[int, _MakeDefaultUnionHook(), Field(ge=10)]
 
 
+def test_final8_b2_traced_handler_filters_by_source_and_isolates_calls() -> None:
+    """Final8 B2 repro: handler(other_type) must be filtered by source and isolated across repeated calls."""
+    # Direction A: Q3 consistency -- calling handler(str) on str | int must still be rejected
+    class _CoerceViaHandler:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(str, handler(str))
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadCoerceHandler(SQLModelBase):
+            x: Annotated[str | int, _CoerceViaHandler(), Field(max_length=5)]
+
+    # Direction B: no false positive on pure int when an outer hook calls handler(bool | int) before handler(source)
+    class _InspectThenSource:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            _ = handler(bool | int)
+            return handler(source)
+
+    class _GoodInspectThenInt(SQLModelBase):
+        x: Annotated[int, BeforeValidator(lambda v: v), _InspectThenSource(), Field(ge=1)]
+
+    assert _GoodInspectThenInt(x=5).x == 5
 
 
+def test_final8_b3_probe_preserves_cross_module_type_alias_namespace() -> None:
+    """Final8 B3 repro: _generates_union probe must keep cross-module TypeAliasType namespace for forward refs in NewType/TypeVar."""
+    mod_name = '_uc_final8_b3_alias_mod'
+    mod = types.ModuleType(mod_name)
+    exec(
+        """
+from typing import Annotated, NewType, TypeVar
+from pydantic import Field, PlainValidator
+
+class _Opaque:
+    pass
+
+type _InnerNull = _Opaque | None
+_NTNull = NewType('_NTNull', '_InnerNull')
+type AliasNTNull = Annotated[_NTNull, PlainValidator(lambda v: v), Field(ge=1)]
+
+_TVBound = TypeVar('_TVBound', bound='_Opaque | int')
+type AliasTVBound = Annotated[_TVBound, PlainValidator(lambda v: v), Field(ge=1)]
+
+_TVConstrained = TypeVar('_TVConstrained', '_Opaque', 'int')
+type AliasTVConstrained = Annotated[_TVConstrained, PlainValidator(lambda v: v), Field(ge=1)]
+""",
+        mod.__dict__,
+    )
+    sys.modules[mod_name] = mod
+    try:
+        for alias_attr in ('AliasNTNull', 'AliasTVBound', 'AliasTVConstrained'):
+            alias_obj: Any = getattr(mod, alias_attr)
+            with pytest.raises(TypeError, match='attaches the constraint'):
+                _ = create_model(f'_BadF8B3_{alias_attr}', __base__=SQLModelBase, x=(alias_obj, ...))
+    finally:
+        _ = sys.modules.pop(mod_name, None)
+
+
+def test_final8_b4_nullable_wrapping_chain_jop_los_with_obtained_rejected() -> None:
+    """Final8 B4 repro: wraps_obtained must detect obtained schema inside chain, json-or-python, and lax-or-strict."""
+    class _NullableChainHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            inner = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.chain_schema([
+                    core_schema.no_info_before_validator_function(lambda v: None if v == 'none' else v, inner),
+                ]),
+            )
+
+    class _NullableJopHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            inner = handler(source)
+            wrapped = core_schema.no_info_before_validator_function(lambda v: None if v == 'none' else v, inner)
+            return core_schema.nullable_schema(
+                core_schema.json_or_python_schema(json_schema=wrapped, python_schema=wrapped),
+            )
+
+    class _NullableLosHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            inner = handler(source)
+            wrapped = core_schema.no_info_before_validator_function(lambda v: None if v == 'none' else v, inner)
+            return core_schema.nullable_schema(
+                core_schema.lax_or_strict_schema(lax_schema=wrapped, strict_schema=wrapped),
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullableChain(SQLModelBase):
+            x: Annotated[int | None, _NullableChainHook(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullableJop(SQLModelBase):
+            x: Annotated[int | None, _NullableJopHook(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullableLos(SQLModelBase):
+            x: Annotated[int | None, _NullableLosHook(), Field(ge=1)]
 
 
