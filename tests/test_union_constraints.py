@@ -5879,3 +5879,205 @@ def test_final15_supplemental_guards() -> None:
 
     assert _F15TableNullableBefore.model_validate({'a': None}).a is None
 
+
+type _Final15PlainInt = int
+type _Final15TopBefore = Annotated[int, BeforeValidator(lambda v: v)]
+type _Final15NestedBefore = Annotated[Annotated[int, BeforeValidator(lambda v: v)], BeforeValidator(lambda v: v)]
+type _Final15RecNull = _Final15RecNull | None
+type _Final15RecBefore = Annotated[_Final15RecBefore, BeforeValidator(lambda v: v)]
+type _Final15MutA = Annotated[_Final15MutB, BeforeValidator(lambda v: v)]
+type _Final15MutB = _Final15MutA | None
+
+
+def test_final15_r2_b1_frozen_ref_not_polluted_by_later_overwrite_when_unreferenced() -> None:
+    """R2-B1: hooks that copy/resolve/discard an obtained ref must not be falsely rejected when a later position overwrites that ref."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    class _CopyRefHook:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler(source).copy()
+
+    class _ResolveCopyAfter:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            resolved: Any = handler.resolve_ref_schema(s).copy()
+            resolved.pop('ref', None)
+            return core_schema.no_info_after_validator_function(lambda v: v, resolved)
+
+    class _DiscardRefReturnInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema()
+
+    # 1. CopyRefHook + Field(ge=1) copies int_schema immediately; later union overwrite does not affect item 0
+    class _BMCopyRef(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-r2-copy'), _CopyRefHook(), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r2-copy')],
+        ]
+
+    assert _BMCopyRef.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+    with pytest.raises(ValidationError):
+        _ = _BMCopyRef.model_validate({'x': ('abc', 'abc')})
+
+    class _SMCopyRef(SQLModelBase):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-r2-copy'), _CopyRefHook(), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r2-copy')],
+        ]
+
+    assert _SMCopyRef.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+
+    # 2. ResolveCopyAfter wraps a copy of int_schema, dropping the ref; later union overwrite does not affect item 0
+    class _BMResolveCopy(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-r2-res'), _ResolveCopyAfter(), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r2-res')],
+        ]
+
+    assert _BMResolveCopy.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+    with pytest.raises(ValidationError):
+        _ = _BMResolveCopy.model_validate({'x': ('abc', 'abc')})
+
+    class _SMResolveCopy(SQLModelBase):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-r2-res'), _ResolveCopyAfter(), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r2-res')],
+        ]
+
+    assert _SMResolveCopy.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+
+    # 3. DiscardRefReturnInt returns plain int_schema; later union overwrite does not affect item 0
+    class _BMDiscard(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-r2-disc'), _DiscardRefReturnInt(), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r2-disc')],
+        ]
+
+    assert _BMDiscard.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+
+    class _SMDiscard(SQLModelBase):
+        x: tuple[
+            Annotated[int, _MakeIntRef('f15-r2-disc'), _DiscardRefReturnInt(), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r2-disc')],
+        ]
+
+    assert _SMDiscard.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+
+
+def test_final15_r2_inplace_mutation_and_recursive_guards() -> None:
+    """R2 guards: plain-int constrained before in-place union mutation, shallow vs nested mutation, recursive aliases."""
+    class _MutateToUnion:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            raw: Any = handler.resolve_ref_schema(s)
+            ref = s['schema_ref'] if s['type'] == 'definition-ref' else ''
+            raw.clear()
+            raw.update(core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=ref))
+            return s
+
+    class _MutateTopKeyToUnion:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            raw: Any = handler.resolve_ref_schema(s)
+            raw['schema'] = core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()])
+            return s
+
+    class _MutateNestedToUnion:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            raw: Any = handler.resolve_ref_schema(s)
+            raw['schema']['schema'] = core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()])
+            return s
+
+    class _MutateRecToInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            raw: Any = handler.resolve_ref_schema(s)
+            ref = s['schema_ref'] if s['type'] == 'definition-ref' else ''
+            raw.clear()
+            raw.update(core_schema.int_schema(ref=ref))
+            return s
+
+    # 1. PlainInt constrained before later in-place union mutation (kills Mut C: validated must be copied)
+    class _BMPlainBeforeMut(BaseModel):
+        x: tuple[Annotated[_Final15PlainInt, Field(ge=1)], Annotated[_Final15PlainInt, _MutateToUnion()]]
+
+    assert _BMPlainBeforeMut.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+    with pytest.raises(ValidationError):
+        _ = _BMPlainBeforeMut.model_validate({'x': ('abc', 'abc')})
+
+    class _SMPlainBeforeMut(SQLModelBase):
+        x: tuple[Annotated[_Final15PlainInt, Field(ge=1)], Annotated[_Final15PlainInt, _MutateToUnion()]]
+
+    assert _SMPlainBeforeMut.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+
+    # 2. Single-key top-level mutation after constraint: Pydantic shallow copy keeps int -> allowed
+    class _BMTopKey(BaseModel):
+        x: tuple[Annotated[_Final15TopBefore, Field(ge=1)], Annotated[_Final15TopBefore, _MutateTopKeyToUnion()]]
+
+    assert _BMTopKey.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+
+    class _SMTopKey(SQLModelBase):
+        x: tuple[Annotated[_Final15TopBefore, Field(ge=1)], Annotated[_Final15TopBefore, _MutateTopKeyToUnion()]]
+
+    assert _SMTopKey.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+
+    # 3. Nested node mutation after constraint: Pydantic shallow copy shares inner node -> crashes -> rejected
+    class _BMNestedMut(BaseModel):
+        x: tuple[Annotated[_Final15NestedBefore, Field(ge=1)], Annotated[_Final15NestedBefore, _MutateNestedToUnion()]]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMNestedMut.model_validate({'x': ('abc', 1)})
+
+    with pytest.raises(TypeError, match=r'_SMNestedMut\.x attaches the constraint'):
+        class _SMNestedMut(SQLModelBase):
+            x: tuple[Annotated[_Final15NestedBefore, Field(ge=1)], Annotated[_Final15NestedBefore, _MutateNestedToUnion()]]
+
+    # 4. Recursive / mutually recursive aliases + in-place mutation (placeholder stops infinite recursion)
+    with pytest.raises(TypeError, match=r'_SMRecNull\.x attaches the constraint'):
+        class _SMRecNull(SQLModelBase):
+            x: Annotated[_Final15RecNull, _MutateRecToInt(), Field(ge=1)]
+
+    class _SMRecBefore(SQLModelBase):
+        x: Annotated[_Final15RecBefore, _MutateRecToInt(), Field(ge=1)]
+
+    assert _SMRecBefore.model_validate({'x': 5}).x == 5
+
+    with pytest.raises(TypeError, match=r'_SMMutRec\.x attaches the constraint'):
+        class _SMMutRec(SQLModelBase):
+            x: Annotated[_Final15MutA, _MutateRecToInt(), Field(ge=1)]
+
+
