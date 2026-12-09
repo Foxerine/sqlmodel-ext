@@ -3653,6 +3653,140 @@ def test_final9_non_null_part_preserves_member_ref_inside_nullable() -> None:
         _ = _GoodPlainAliasMember(x=0)
 
 
+def test_final9_r2_b1_in_place_mutation_preserves_prior_hook_derivations() -> None:
+    """Final9 R2-B1: in-place mutation judges obtained schema as obtained (frozen), preserving prior hooks & derivations."""
+    class _Opaque:
+        pass
+
+    class _NullableBeforeWrap:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            inner = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(lambda v: None if v == '' else v, inner),
+            )
+
+    class _NullableAfterWrap:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            inner = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.no_info_after_validator_function(lambda v: v, inner),
+            )
+
+    class _MakeUnion:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()])
+
+    class _MakeNullableUnion:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()]),
+            )
+
+    class _MakeNullableInt:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(core_schema.int_schema())
+
+    class _WrapInnerAfterInPlace:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            s = handler(source)
+            if s['type'] == 'nullable':
+                s['schema'] = core_schema.no_info_after_validator_function(lambda v: v, s['schema'])
+            return s
+
+    class _MutateWholeInPlace:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            raw: Any = handler(source)
+            wrapped = core_schema.no_info_after_validator_function(lambda v: v, raw.copy())
+            raw.clear()
+            raw.update(wrapped)
+            return raw
+
+    # Chained hook + in-place mutation must still see prior hook's nullable/union/derivation
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadR2B1BeforeInPlace(SQLModelBase):
+            x: Annotated[int | None, _NullableBeforeWrap(), _WrapInnerAfterInPlace(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadR2B1AfterInPlace(SQLModelBase):
+            x: Annotated[int | None, _NullableAfterWrap(), _WrapInnerAfterInPlace(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadR2B1MakeUnionWhole(SQLModelBase):
+            x: Annotated[int, _MakeUnion(), _MutateWholeInPlace(), Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadR2B1MakeNullUnionInner(SQLModelBase):
+            x: Annotated[int, _MakeNullableUnion(), _WrapInnerAfterInPlace(), Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadR2B1PlainValWhole(SQLModelBase):
+            x: Annotated[_Opaque | int, PlainValidator(lambda v: 1), _MutateWholeInPlace(), Field(ge=1)]
+
+    # Non-FP control: MakeNullableInt + WrapInnerAfterInPlace stays allowed
+    class _GoodR2B1MakeNullInt(SQLModelBase):
+        x: Annotated[int, _MakeNullableInt(), _WrapInnerAfterInPlace(), Field(ge=1)]
+
+    assert _GoodR2B1MakeNullInt.model_validate({'x': None}).x is None
+    assert _GoodR2B1MakeNullInt(x=5).x == 5
+    with pytest.raises(ValidationError):
+        _ = _GoodR2B1MakeNullInt(x=0)
+
+
+def test_final9_r2_b2_resolve_ref_schema_subpart_and_copy_rejected() -> None:
+    """Final9 R2-B2: resolve_ref_schema on a sub-part or shallow copy of an obtained schema is tracked."""
+    class _AddDefault:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            return core_schema.with_default_schema(handler(source), default=1)
+
+    class _ResolveSubpartAndWrap:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'resolve_ref_schema'):
+                return core_schema.int_schema()
+            s: Any = handler(source)
+            resolved = handler.resolve_ref_schema(s['schema'])
+            return core_schema.nullable_schema(
+                core_schema.no_info_wrap_validator_function(lambda v, h: h(None if v == '' else v), resolved),
+            )
+
+    class _CopyThenResolveAndWrap:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'resolve_ref_schema'):
+                return core_schema.int_schema()
+            s = handler(source).copy()
+            resolved = handler.resolve_ref_schema(s)
+            return core_schema.nullable_schema(
+                core_schema.no_info_wrap_validator_function(lambda v, h: h(None if v == '' else v), resolved),
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadR2B2Subpart(SQLModelBase):
+            x: Annotated[_Final9NullInt, _AddDefault(), _ResolveSubpartAndWrap(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadR2B2Copy(SQLModelBase):
+            x: Annotated[_Final9NullInt, _CopyThenResolveAndWrap(), Field(ge=1)]
+
+    # Non-FP controls: plain int alias with subpart/copy resolve stays allowed
+    class _GoodR2B2PlainInt(SQLModelBase):
+        a: Annotated[_Final9PlainInt, _AddDefault(), _ResolveSubpartAndWrap(), Field(ge=1)] = 5
+        b: Annotated[_Final9PlainInt, _CopyThenResolveAndWrap(), Field(ge=1)] = 5
+
+    assert _GoodR2B2PlainInt(a=10, b=10).b == 10
+    with pytest.raises(ValidationError):
+        _ = _GoodR2B2PlainInt(a=0, b=10)
+
+
+
 
 
 
