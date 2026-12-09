@@ -1292,21 +1292,23 @@ with warnings.catch_warnings():
             judged by the schemas alone, not by what hooks made them out of --
             for a definition that replaced the one a reference stood for where
             it was used (``_Meaning``): what another place's hook made it out of
-            does not count here.
+            does not count here, the references its schema hands the value on
+            to do.
             """
-            derivation = None if schemas_only else self._derivations.get(id(schema))
+            derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
                 non_null = derivation.below_nullable and not self._keeps_none(schema, frozenset())
-                if derivation.declared is not None:
-                    if id(schema) not in self._declared_unions:
-                        self._declared_unions[id(schema)] = self._generates_union(derivation.declared, non_null)
-                    if self._declared_unions[id(schema)]:
+                if not schemas_only:
+                    if derivation.declared is not None:
+                        if id(schema) not in self._declared_unions:
+                            self._declared_unions[id(schema)] = self._generates_union(derivation.declared, non_null)
+                        if self._declared_unions[id(schema)]:
+                            return True
+                    elif any(
+                        self._stands_for_union(*(self._non_null_part(made_from, followed) if non_null else (made_from, followed)))
+                        for made_from in derivation.made_from
+                    ):
                         return True
-                elif any(
-                    self._stands_for_union(*(self._non_null_part(made_from, followed) if non_null else (made_from, followed)))
-                    for made_from in derivation.made_from
-                ):
-                    return True
                 # What the hook obtained is judged as obtained. A reference to it its schema still hands the value on
                 # to (``after(f, handler(source))``) is validated with the definition under it once the field is
                 # complete, which a schema given the same ``ref`` in another place may have replaced since. Only
