@@ -2919,6 +2919,105 @@ def test_pair9_r4_b2_nullable_bytesize_hook_not_false_positive() -> None:
             _ = cls(x='512B')
 
 
+def test_pair9_r5_nested_context_and_nullable_non_null_guards() -> None:
+    """Pair9 R5 guards: kills R5-M3 (innermost model ns push) & R5-M4 (innermost config_wrapper), plus definition-ref and double-nullable non_null guards."""
+    # 1. Cross-module nested defer_build BaseModel: kills R5-M3 (inner module ns) and R5-M4 (inner model_config)
+    mod_name = '_uc_pair9_r5_inner_mod'
+    mod = types.ModuleType(mod_name)
+    exec(
+        """
+from typing import Annotated, TypeVar
+from pydantic import BaseModel, ConfigDict, Field, PlainValidator
+from pydantic_core import core_schema
+
+class _InnerOpaque:
+    pass
+
+_InnerBoundTV = TypeVar('_InnerBoundTV', bound='_InnerOpaque | None')
+
+class _InnerNeedsConfig:
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source, handler):
+        if handler._generate_schema._config_wrapper.regex_engine != 'python-re':
+            raise RuntimeError('wrong config')
+        return core_schema.int_schema()
+
+type _InnerConfigUnion = _InnerNeedsConfig | _InnerOpaque
+
+class InnerNsModel(BaseModel):
+    model_config = ConfigDict(defer_build=True)
+    a: Annotated[_InnerBoundTV, PlainValidator(lambda v: None), Field(ge=1)]
+
+class InnerConfigModel(BaseModel):
+    model_config = ConfigDict(defer_build=True, regex_engine='python-re')
+    a: Annotated[_InnerConfigUnion, PlainValidator(lambda v: 1), Field(ge=1)]
+""",
+        mod.__dict__,
+    )
+    sys.modules[mod_name] = mod
+    try:
+        inner_ns: Any = mod.InnerNsModel
+        inner_cfg: Any = mod.InnerConfigModel
+
+        with pytest.raises(TypeError, match='attaches the constraint'):
+            _ = create_model('_BadOuterNs', __base__=SQLModelBase, x=(inner_ns, ...))
+
+        with pytest.raises(TypeError, match='attaches the constraint'):
+            _ = create_model('_BadOuterCfg', __base__=SQLModelBase, x=(inner_cfg, ...))
+    finally:
+        _ = sys.modules.pop(mod_name, None)
+
+    # 2. definition-ref, double nullable, and nullable wrapping inner schema of T | None vs A | B | None
+    class _DeepCopyHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return copy.deepcopy(handler(source))
+
+    class _NullableBeforeHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(lambda v: None if v == '' else v, handler(source)),
+            )
+
+    class _DoubleNullableBefore:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.nullable_schema(
+                    core_schema.no_info_before_validator_function(lambda v: v, handler(source)),
+                ),
+            )
+
+    class _NullableBeforeInner:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            s = handler(source)
+            assert s['type'] == 'nullable'
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(lambda v: v, s['schema']),
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullAliasDeepCopy(SQLModelBase):
+            x: Annotated[_NullableIntAlias, _DeepCopyHook(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullAliasBeforeDeepCopy(SQLModelBase):
+            x: Annotated[_NullableIntAlias, _NullableBeforeHook(), _DeepCopyHook(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadDoubleNullable(SQLModelBase):
+            x: Annotated[bool | int, _DoubleNullableBefore(), Field(ge=10)]
+
+    class _GoodNullableBeforeInnerOpt(SQLModelBase):
+        x: Annotated[int | None, _NullableBeforeInner(), Field(ge=1)] = None
+
+    assert _GoodNullableBeforeInnerOpt(x=None).x is None
+    assert _GoodNullableBeforeInnerOpt(x=5).x == 5
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullableBeforeInnerMulti(SQLModelBase):
+            x: Annotated[bool | int | None, _NullableBeforeInner(), Field(ge=10)] = None
+
+
+
 
 
 
