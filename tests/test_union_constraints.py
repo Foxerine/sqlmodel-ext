@@ -3397,6 +3397,8 @@ def test_final8_r2_guards() -> None:
 
 
 type _Final9NullInt = int | None
+type _Final9NullInt2 = _Final9NullInt
+type _Final9PlainInt = int
 
 
 def test_final9_supplemental_guards() -> None:
@@ -3464,6 +3466,192 @@ def test_final9_supplemental_guards() -> None:
     assert inst.s_opt is None
     assert inst.s_unset is Unset
     assert inst.s_bool is True
+
+
+def test_final9_b1_in_place_mutation_of_obtained_schema_rejected() -> None:
+    """Final9 B1: hooks mutating handler(source) in place must still be rejected on unions and allowed on int | None."""
+    class _WrapInnerAfterInPlace:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            s = handler(source)
+            if s['type'] == 'nullable':
+                s['schema'] = core_schema.no_info_after_validator_function(lambda v: v, s['schema'])
+            return s
+
+    class _WrapInnerBeforeInPlace:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            s = handler(source)
+            if s['type'] == 'nullable':
+                s['schema'] = core_schema.no_info_before_validator_function(
+                    lambda v: None if v == '' else v, s['schema'],
+                )
+            return s
+
+    class _MutateWholeInPlace:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            raw: Any = handler(source)
+            wrapped = core_schema.no_info_after_validator_function(lambda v: v, raw.copy())
+            raw.clear()
+            raw.update(wrapped)
+            return raw
+
+    class _MetadataOnlyInPlace:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            s = handler(source)
+            s.setdefault('metadata', {})['final9_tag'] = True
+            return s
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB1BoolIntNull(SQLModelBase):
+            x: Annotated[bool | int | None, _WrapInnerAfterInPlace(), Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB1AliasNull(SQLModelBase):
+            x: Annotated[_Final9NullInt | None, _WrapInnerBeforeInPlace(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB1Whole(SQLModelBase):
+            x: Annotated[bool | int, _MutateWholeInPlace(), Field(ge=10)]
+
+    class _GoodB1Nullable(SQLModelBase):
+        a: Annotated[int | None, _WrapInnerAfterInPlace(), Field(ge=10)] = None
+        b: Annotated[int | None, _MetadataOnlyInPlace(), Field(ge=1)] = None
+
+    assert _GoodB1Nullable(a=None, b=None).a is None
+    assert _GoodB1Nullable(a=15, b=2).a == 15
+    with pytest.raises(ValidationError):
+        _ = _GoodB1Nullable(a=5)
+
+
+def test_final9_b2_resolve_ref_schema_in_hook_rejected() -> None:
+    """Final9 B2: handler.resolve_ref_schema(handler(source)) wrapped with wrap validator inside nullable is rejected."""
+    class _ResolveAndWrapNullable:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'resolve_ref_schema'):
+                return core_schema.int_schema()
+            s = handler(source)
+            while s['type'] == 'definition-ref':
+                s = handler.resolve_ref_schema(s)
+            return core_schema.nullable_schema(
+                core_schema.no_info_wrap_validator_function(
+                    lambda v, h: h(None if v == '' else v),
+                    s,
+                )
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB2Direct(SQLModelBase):
+            x: Annotated[_Final9NullInt, _ResolveAndWrapNullable(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadB2Chained(SQLModelBase):
+            x: Annotated[_Final9NullInt2, _ResolveAndWrapNullable(), Field(ge=1)]
+
+    class _GoodB2PlainInt(SQLModelBase):
+        x: Annotated[_Final9PlainInt, _ResolveAndWrapNullable(), Field(ge=1)] = 5
+
+    assert _GoodB2PlainInt(x=10).x == 10
+    with pytest.raises(ValidationError):
+        _ = _GoodB2PlainInt(x=0)
+
+
+def test_final9_b3_result_preserving_wrappers_rejected() -> None:
+    """Final9 B3: custom-error, json, function-before, chain wrapping union/nullable are rejected; non-union allowed."""
+    class _CustomErrNullable:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.custom_error_schema(
+                core_schema.nullable_schema(core_schema.int_schema()),
+                custom_error_type='final9_err',
+                custom_error_message='bad',
+            )
+
+    class _CustomErrUnion:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.custom_error_schema(
+                core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()]),
+                custom_error_type='final9_err',
+                custom_error_message='bad',
+            )
+
+    class _JsonNullable:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.json_schema(core_schema.nullable_schema(core_schema.int_schema()))
+
+    class _BeforeNullable:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(
+                lambda v: v,
+                core_schema.nullable_schema(core_schema.int_schema()),
+            )
+
+    class _ChainEndingInUnion:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.chain_schema([
+                core_schema.any_schema(),
+                core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()]),
+            ])
+
+    class _GoodWrappers:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.custom_error_schema(
+                core_schema.no_info_before_validator_function(
+                    lambda v: v,
+                    core_schema.chain_schema([core_schema.any_schema(), core_schema.int_schema()]),
+                ),
+                custom_error_type='final9_err',
+                custom_error_message='bad',
+            )
+
+    class _GoodBareJson:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.json_schema()
+
+    for bad_cls in (_CustomErrNullable, _CustomErrUnion, _JsonNullable, _BeforeNullable, _ChainEndingInUnion):
+        bad_ann: Any = Annotated[bad_cls, Field(ge=1)]
+        with pytest.raises(TypeError, match='attaches the constraint'):
+            _ = create_model(f'_BadB3_{bad_cls.__name__}', __base__=SQLModelBase, x=(bad_ann, ...))
+
+    class _GoodB3(SQLModelBase):
+        a: Annotated[_GoodWrappers, Field(ge=1)]
+        b: Annotated[_GoodBareJson, Field(min_length=1)]
+
+    assert _GoodB3.model_validate({'a': 5, 'b': '"ok"'}).a == 5
+
+
+def test_final9_non_null_part_preserves_member_ref_inside_nullable() -> None:
+    """Final9: _non_null_part stops at a definition-ref inside nullable (N | None keeps N as a union)."""
+    class _RebuildNullableInt:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if hasattr(handler, 'generate_schema'):
+                _ = handler(source)
+            return core_schema.nullable_schema(core_schema.int_schema())
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullAliasMember(SQLModelBase):
+            x: Annotated[_Final9NullInt | None, _RebuildNullableInt(), Field(ge=1)]
+
+    class _GoodPlainAliasMember(SQLModelBase):
+        x: Annotated[_Final9PlainInt | None, _RebuildNullableInt(), Field(ge=1)] = None
+
+    assert _GoodPlainAliasMember(x=None).x is None
+    assert _GoodPlainAliasMember(x=5).x == 5
+    with pytest.raises(ValidationError):
+        _ = _GoodPlainAliasMember(x=0)
+
 
 
 
