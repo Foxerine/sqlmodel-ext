@@ -769,7 +769,13 @@ with warnings.catch_warnings():
           the hook obtains through its handler for its declared type counts,
           including a definition it resolves a reference in it to, each judged
           as it was when obtained, should the hook change it in place), or the
-          check of a constraint applied before. A hook that gives its schema a
+          check of a constraint applied before. A hook that returns what it
+          obtained returns their schema, judged as is; one that returns a
+          schema taken out of what it obtained (``handler(source)['schema']``)
+          is judged by what it obtained -- unless that is the inside of an
+          obtained ``nullable`` returned below the hook's own
+          (``nullable(handler(source)['schema'])``, which is what was
+          obtained). A hook that gives its schema a
           ``ref`` gets back a reference to it; its schema is the definition
           (not so for a reference to a definition it obtained, which is
           shared). When the hook's schema is a ``nullable``, Pydantic applies
@@ -1008,14 +1014,23 @@ with warnings.catch_warnings():
                 # ``nullable(before(handler(source)))`` or ``nullable(wrap(deepcopy(handler(source))))`` lets
                 # ``None`` through, ``nullable(before(handler(source)['schema']))`` does not.
                 # What was obtained is judged as it was obtained (``_Obtained.frozen``): the hook may have changed it
-                # in place (``s['schema'] = after(f, s['schema'])``, ``s.clear(); s.update(...)``). The schemas the
-                # obtained ones hand the value to are theirs, not the hook's (``handler(source).copy()`` shares
-                # them), as long as the hook left them as they were.
-                theirs = {
-                    id(node.schema) for entry in mine for node in entry.shape
-                    if node.schema['type'] == node.type
-                    and tuple(id(child) for child in _value_children(node.schema)) == node.children
-                }
+                # in place (``s['schema'] = after(f, s['schema'])``, ``s.clear(); s.update(...)``). Only what was
+                # obtained, as long as the hook left it as it was, is theirs, not the hook's; below the hook's own
+                # ``nullable`` so is the first schema inside an obtained ``nullable`` (``nullable(s['schema'])`` is
+                # ``s``). Any other schema the hook took out of what it obtained (``s['schema']`` alone, the inside
+                # of a wrapper an earlier hook made) is the hook's, made out of what it obtained.
+                obtained_as_is: set[int] = set()
+                non_null_as_is: set[int] = set()
+                for entry in mine:
+                    inside_nullable = False
+                    for node in entry.shape:  # as obtained, depth first
+                        if node.schema['type'] == node.type and tuple(
+                            id(child) for child in _value_children(node.schema)
+                        ) == node.children:
+                            (non_null_as_is if inside_nullable else obtained_as_is).add(id(node.schema))
+                        if node.type != 'nullable':
+                            break
+                        inside_nullable = True
                 # A hook that gave its schema a ``ref`` gets back a reference to it (Pydantic stores the schema as a
                 # definition); its schema is that definition. A reference to one that the hook obtained in any way
                 # (for any type, anywhere in what it obtained) is not: that definition is shared, with whatever else
@@ -1034,7 +1049,8 @@ with warnings.catch_warnings():
                     if node['type'] == 'nullable':  # passed through, whether the hook made or changed it or not
                         below_nullable = True
                         continue
-                    if id(node) not in theirs and node['type'] not in _UNION_SCHEMA_TYPES:
+                    theirs = id(node) in obtained_as_is or (below_nullable and id(node) in non_null_as_is)
+                    if not theirs and node['type'] not in _UNION_SCHEMA_TYPES:
                         self._derivations[id(node)] = _Derivation(
                             node,
                             tuple(entry.frozen for entry in mine),
@@ -1114,7 +1130,7 @@ with warnings.catch_warnings():
                     except Exception:  # still cannot be generated, whatever Pydantic or a hook raised
                         schema = None
                 if schema is not None:
-                    return probe._stands_for_union(probe._non_null_part(schema, frozenset()) if non_null else schema, frozenset())
+                    return probe._stands_for_union(*(probe._non_null_part(schema, frozenset()) if non_null else (schema, frozenset())))
             origin = get_origin(declared.annotation)
             if origin is not types.UnionType and origin is not TYPING_UNION:
                 return False
@@ -1124,20 +1140,22 @@ with warnings.catch_warnings():
                 self,
                 schema: pydantic_core_schema.CoreSchema,
                 followed: frozenset[str],
-        ) -> pydantic_core_schema.CoreSchema:
+        ) -> tuple[pydantic_core_schema.CoreSchema, frozenset[str]]:
             """
-            What ``schema`` validates once ``None`` is taken out: the inside of its outer ``nullable`` layers.
+            What ``schema`` validates once ``None`` is taken out -- the inside of its outer ``nullable`` layers -- and the references followed to get there.
 
             They are reached through references to definitions and through
             wrappers that return their inner schema's result (``_result_schema``).
             Inside a ``nullable`` only further ``nullable`` layers are taken off:
             a reference there is the non-``None`` member itself (``N | None`` with
             ``type N = int | None`` keeps ``N``, a union). ``followed``: the
-            references already followed.
+            references already followed, returned with the ones followed here so
+            that judging the result does not follow them again (a recursive alias
+            would otherwise lead back to it without end).
             """
             if schema['type'] == 'nullable':
                 # The first schema inside that is not ``nullable`` (Pydantic moves a constraint through each layer).
-                return next(node for node in _value_schemas(schema['schema']) if node['type'] != 'nullable')
+                return next(node for node in _value_schemas(schema['schema']) if node['type'] != 'nullable'), followed
             if (inner := _result_schema(schema)) is not None:
                 return self._non_null_part(inner, followed)
             if (
@@ -1146,7 +1164,7 @@ with warnings.catch_warnings():
                 and (target := self.defs.get_schema_from_ref(ref)) is not None
             ):
                 return self._non_null_part(target, followed | {ref})
-            return schema
+            return schema, followed
 
         def _stands_for_union(self, schema: pydantic_core_schema.CoreSchema, followed: frozenset[str]) -> bool:
             """Whether ``schema`` stands for a union (see the class docstring); ``followed``: the references already followed."""
@@ -1159,7 +1177,7 @@ with warnings.catch_warnings():
                     if self._declared_unions[id(schema)]:
                         return True
                 elif any(
-                    self._stands_for_union(self._non_null_part(made_from, frozenset()) if non_null else made_from, followed)
+                    self._stands_for_union(*(self._non_null_part(made_from, followed) if non_null else (made_from, followed)))
                     for made_from in derivation.made_from
                 ):
                     return True
