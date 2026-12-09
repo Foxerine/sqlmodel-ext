@@ -24,6 +24,7 @@ from pydantic import (
     BeforeValidator,
     Discriminator,
     GetCoreSchemaHandler,
+    GetJsonSchemaHandler,
     Json,
     PlainSerializer,
     PlainValidator,
@@ -42,7 +43,7 @@ from pydantic import (
     field_validator,
 )
 from pydantic import Field as PydanticField
-from pydantic.json_schema import SkipJsonSchema
+from pydantic.json_schema import JsonSchemaValue, SkipJsonSchema
 from pydantic_core import core_schema
 from sqlalchemy import JSON, BigInteger, Column
 from sqlmodel import Field, SQLModel
@@ -191,6 +192,11 @@ type _Final6CbStaysBound[T: _Final6NeverDefined] = Callable[  # pyright: ignore[
 type _Final6CbStaysConstr[T: (_Final6NeverDefined, int)] = Callable[  # pyright: ignore[reportUndefinedVariable]
     ..., Annotated[T | None, PlainSerializer(lambda v: v), Field(min_length=1)]
 ]
+type _Final6LazyLater = _Final6LaterDefined | int
+
+
+class _Final6LaterDefined(SQLModelBase):
+    v: int
 
 
 class _Final3AutoRebuildModel(SQLModelBase):
@@ -2159,6 +2165,61 @@ def test_final6_b1_stays_nullable_lazy_typevar_and_typevartuple_in_non_schema_po
             'assert _SmStaysDef.__pydantic_complete__ is True\n',
             ns,
         )
+
+
+def test_pair8_b1_fix_guards() -> None:
+    """Pair8 guards: resolvable lazy PEP 695 alias is still rejected, and _stays_nullable broad except does not swallow real boundaries."""
+    # 1. Lazy PEP 695 alias referencing a later-defined class is still rejected when constrained
+    with pytest.raises(TypeError):
+        class _BadLazyLater(SQLModelBase):
+            x: Annotated[_Final6LazyLater, Field(ge=1)]
+
+    # 2. Wrapping hook with __get_pydantic_json_schema__ + WithJsonSchema / SkipJsonSchema
+    class _WrappingWithJS:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler(source))
+
+        def __get_pydantic_json_schema__(self, cs: core_schema.CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+            js = handler(cs)
+            js['x-custom'] = True
+            return js
+
+    with pytest.raises(TypeError):
+        class _BadWrapJS(SQLModelBase):
+            x: Annotated[int | None, _WrappingWithJS(), Field(ge=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadWithJSBefore(SQLModelBase):
+            x: Annotated[int | None, WithJsonSchema({'type': 'integer'}), SkipJsonSchema(), BeforeValidator(lambda v: v), Field(ge=1)] = None
+
+    # 3. arbitrary_types_allowed + Self + model_rebuild(_types_namespace=...) still detect wrapping boundary
+    class _CustomArb:
+        pass
+
+    with pytest.raises(TypeError):
+        class _BadArbWrap(SQLModelBase):
+            model_config = SQLModelExtConfig(arbitrary_types_allowed=True)
+            x: Annotated[_CustomArb | None, BeforeValidator(lambda v: v), Field(min_length=1)] = None
+
+    with pytest.raises(TypeError):
+        class _BadSelfWrap(SQLModelBase):
+            child: Annotated[Self | None, BeforeValidator(lambda v: v), Field(min_length=1)] = None
+
+    class _RebuiltBadWrap(SQLModelBase):
+        x: 'Annotated[_Pair8Target | None, _Pair8Wrap(), Field(min_length=1)]' = None  # pyright: ignore[reportUndefinedVariable]
+
+    class _Pair8Target(SQLModelBase):
+        v: str
+
+    class _Pair8Wrap:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler(source))
+
+    with pytest.raises(TypeError):
+        _RebuiltBadWrap.model_rebuild(
+            _types_namespace={'_Pair8Target': _Pair8Target, '_Pair8Wrap': _Pair8Wrap, 'Annotated': Annotated, 'Field': Field},
+        )
+
 
 
 
