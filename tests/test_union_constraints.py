@@ -9,12 +9,13 @@ import json
 import sys
 import types
 import typing
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
-from typing import Annotated, Any, Literal, Self, TypeVar, Union
+from typing import Annotated, Any, Generic, Literal, Self, TypeVar, Union
 
 import annotated_types as at
 import pytest
+import typing_extensions as te
 from pydantic import (
     AfterValidator,
     AllowInfNan,
@@ -124,6 +125,19 @@ class _Pair4RebuildB2(SQLModelBase):
 
 type _Final3StrUnionAlias = 'bool | int'
 type _Final3StrUnsetAlias = 'Unset'
+type _Pair5StrGenericGood[T] = 'list[T]'
+type _Pair5StrGenericBad[T] = "Annotated[T | bool, Field(ge=10)]"
+type _Pair5StrGenericConstrained[T] = "Annotated[T, Field(ge=10)]"
+type _Pair5StrRec = 'int | list[_Pair5StrRec]'
+_Pair5IntName = int
+_Pair5SameIntTV = TypeVar('_Pair5SameIntTV', '_Pair5IntName', 'int')
+type _Pair5SameIntAlias = _Pair5SameIntTV
+_Pair5TET = TypeVar('_Pair5TET')
+_Pair5TEUnion = te.TypeAliasType('_Pair5TEUnion', bool | int)
+_Pair5TEStrUnion = te.TypeAliasType('_Pair5TEStrUnion', 'bool | int')
+_Pair5TEGenericUnion = te.TypeAliasType('_Pair5TEGenericUnion', _Pair5TET | bool, type_params=(_Pair5TET,))
+_Pair5TEGenericConstrained = te.TypeAliasType('_Pair5TEGenericConstrained', Annotated[_Pair5TET, Field(ge=10)], type_params=(_Pair5TET,))
+_Pair5TERec = te.TypeAliasType('_Pair5TERec', 'int | list[_Pair5TERec]')
 
 
 class _Final3AutoRebuildModel(SQLModelBase):
@@ -1457,4 +1471,177 @@ def test_final3_b3_string_forward_ref_in_typevar_and_type_alias() -> None:
         with pytest.raises(TypeError):
             class _BadTVStrDefaultUnion(SQLModelBase):
                 x: Annotated[TVStrDefaultUnion, Field(ge=10)]
+
+
+# ==================== Pair 5: _evaluated paths, alias push, typing_extensions & NameError repro ====================
+
+
+def test_pair5_evaluated_paths_alias_push_and_typing_extensions() -> None:
+    """0f2eb77: _evaluated (union members / entry / _resolve), alias ns push (generic T & cross-module), typing_extensions aliases, rejected subclasses."""
+    # 1. Union member _evaluated (Union['int', 'None'] inside TypeVar bound)
+    TVUnionStrNone = TypeVar('TVUnionStrNone', bound=Union['int', 'None'])
+
+    class _GoodUnionStrNone(SQLModelBase):
+        x: Annotated[TVUnionStrNone, Field(ge=1)] = None
+
+    assert _GoodUnionStrNone(x=None).x is None
+    assert _GoodUnionStrNone(x=3).x == 3
+
+    # 2. Entry _evaluated (Annotated['bool | int', 'tag'] inside TypeVar bound)
+    TVAnnStrUnion = TypeVar('TVAnnStrUnion', bound=Annotated['bool | int', 'tag'])
+    with pytest.raises(TypeError):
+        class _BadAnnStrUnion(SQLModelBase):
+            x: Annotated[TVAnnStrUnion, Field(ge=10)]
+
+    # 3. _resolve _evaluated (Annotated['Unset', 'tag'] inside TypeVar bound in union with None)
+    TVAnnStrUnset = TypeVar('TVAnnStrUnset', bound=Annotated['Unset', 'tag'])
+    with pytest.raises(TypeError):
+        class _BadAnnStrUnset(SQLModelBase):
+            x: Annotated[TVAnnStrUnset | None, Field(ge=1)] = Unset
+
+    # 4. Generic PEP 695 alias with string value referencing its own type param T + recursive string alias
+    class _GoodStrGeneric(SQLModelBase):
+        xs: _Pair5StrGenericGood[int]
+        rec: _Pair5StrRec = 1
+
+    assert _GoodStrGeneric(xs=[1, 2], rec=[1, [2]]).xs == [1, 2]
+
+    with pytest.raises(TypeError):
+        class _BadStrGeneric(SQLModelBase):
+            x: _Pair5StrGenericBad[int]
+
+    # String generic alias whose constraint targets T directly: requires eval_type BEFORE replace_types
+    with pytest.raises(TypeError):
+        class _BadStrGenericConstrained(SQLModelBase):
+            x: _Pair5StrGenericConstrained[bool | int]
+
+    # Alias to TypeVar whose string constraints collapse to one type (int): requires _evaluated in _type_var_target
+    class _GoodSameIntAlias(SQLModelBase):
+        x: Annotated[_Pair5SameIntAlias, Field(ge=1)]
+
+    assert _GoodSameIntAlias(x=5).x == 5
+
+    # 5. Cross-module alias push (typing & typing_extensions) prevents shadowing by model's module
+    mod_a_name = '_uc_pair5_alias_mod_a'
+    mod_b_name = '_uc_pair5_alias_mod_b'
+    mod_a = types.ModuleType(mod_a_name)
+    mod_b = types.ModuleType(mod_b_name)
+    sys.modules[mod_a_name] = mod_a
+    sys.modules[mod_b_name] = mod_b
+    try:
+        exec(
+            'from typing import Annotated, TypeVar\n'
+            'import typing_extensions as te\n'
+            'from pydantic import PlainSerializer\n'
+            'from sqlmodel import Field\n'
+            'from sqlmodel_ext import SQLModelBase\n'
+            'class Shared(SQLModelBase):\n'
+            '    v: int = 1\n'
+            'TV_A = TypeVar("TV_A", bound="Shared")\n'
+            'type AliasPep695 = Annotated[list[TV_A] | None, PlainSerializer(lambda v: v), Field(max_length=3)]\n'
+            'AliasTE = te.TypeAliasType("AliasTE", Annotated[list["Shared"] | None, PlainSerializer(lambda v: v), Field(max_length=3)])\n',
+            mod_a.__dict__,
+        )
+        exec(
+            'from sqlmodel_ext import SQLModelBase\n'
+            f'from {mod_a_name} import AliasPep695, AliasTE\n'
+            'class Shared:\n'
+            '    pass\n'
+            'class Outer(SQLModelBase):\n'
+            '    a: AliasPep695 = None\n'
+            '    b: AliasTE = None\n',
+            mod_b.__dict__,
+        )
+        outer = mod_b.__dict__['Outer'](a=None, b=None)
+        assert outer.a is None
+        assert outer.b is None
+    finally:
+        sys.modules.pop(mod_a_name, None)
+        sys.modules.pop(mod_b_name, None)
+
+    # 6. typing_extensions.TypeAliasType (plain, string, generic union, generic constrained, recursive)
+    with pytest.raises(TypeError):
+        class _BadTEUnion(SQLModelBase):
+            x: Annotated[_Pair5TEUnion, Field(ge=10)]
+
+    with pytest.raises(TypeError):
+        class _BadTEStrUnion(SQLModelBase):
+            x: Annotated[_Pair5TEStrUnion, Field(ge=10)]
+
+    with pytest.raises(TypeError):
+        class _BadTEGenericUnion(SQLModelBase):
+            x: Annotated[_Pair5TEGenericUnion[int], Field(ge=10)]
+
+    with pytest.raises(TypeError):
+        class _BadTEGenericConstrained(SQLModelBase):
+            x: _Pair5TEGenericConstrained[bool | int]
+
+    class _GoodTE(SQLModelBase):
+        a: _Pair5TEGenericConstrained[int]
+        b: _Pair5TERec = 1
+
+    assert _GoodTE(a=10, b=[1, [2]]).a == 10
+
+    with pytest.raises(TypeError):
+        class _BadTERec(SQLModelBase):
+            x: Annotated[_Pair5TERec, Field(max_length=3)]
+
+    # 7. Subclasses of a rejected defer_build model
+    class _DefBadParent(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, Field(ge=10)]
+
+    with pytest.raises(TypeError):
+        _DefBadParent(x=15)
+
+    class _SubFixed(_DefBadParent):
+        x: int = Field(ge=10)
+
+    assert _SubFixed(x=15).x == 15
+
+    class _SubStillBad(_DefBadParent):
+        pass
+
+    with pytest.raises(TypeError):
+        _SubStillBad(x=15)
+    with pytest.raises(TypeError):
+        _SubStillBad(x=15)
+
+
+def test_pair5_b1_unevaluated_forward_ref_in_callable_and_opaque_generic_typevar() -> None:
+    """Pair5 B1: valid models Pydantic completes without evaluating ForwardRefs inside Callable / custom / arbitrary generics must not raise NameError."""
+    T = TypeVar('T')
+
+    class _OpaqueGeneric(Generic[T]):
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.any_schema()
+
+    class _ArbGeneric(Generic[T]):
+        pass
+
+    TVCallable = TypeVar('TVCallable', bound=Callable[..., '_Pair5NeverDefined1'])
+    TVOpaque = TypeVar('TVOpaque', bound=_OpaqueGeneric['_Pair5NeverDefined2'])
+    TVArb = TypeVar('TVArb', bound=_ArbGeneric['_Pair5NeverDefined3'])
+
+    class _GoodCallableTV(SQLModelBase):
+        cb: TVCallable
+
+    assert _GoodCallableTV.__pydantic_complete__ is True
+    assert _GoodCallableTV(cb=lambda: 1).cb() == 1
+
+    class _GoodOpaqueTV(SQLModelBase):
+        x: TVOpaque
+
+    assert _GoodOpaqueTV.__pydantic_complete__ is True
+    assert _GoodOpaqueTV(x='any').x == 'any'
+
+    class _GoodArbTV(SQLModelBase):
+        model_config = SQLModelExtConfig(arbitrary_types_allowed=True)
+        x: TVArb
+
+    assert _GoodArbTV.__pydantic_complete__ is True
+    inst = _ArbGeneric()
+    assert _GoodArbTV(x=inst).x is inst
+
 
