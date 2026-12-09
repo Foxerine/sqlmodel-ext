@@ -4717,5 +4717,214 @@ def test_final12_r2_model_dataclass_wrapper_non_leak_guards() -> None:
         _ = _GoodNullableModelHook.model_validate({'x': 10})
 
 
+class _Final13NullableAfterHook:
+    def __get_pydantic_core_schema__(
+        self, source: Any, handler: GetCoreSchemaHandler,
+    ) -> core_schema.CoreSchema:
+        _ = handler(source)
+        return core_schema.nullable_schema(
+            core_schema.no_info_after_validator_function(lambda v: v, core_schema.int_schema()),
+        )
+
+
+type _Final13RecNullableAfter = Annotated[_Final13RecNullableAfter, _Final13NullableAfterHook(), Field(ge=1)]
+
+
+def test_final13_b1_hook_stripping_outer_wrapper_cannot_bypass_derivation() -> None:
+    """Final13 B1: a hook stripping an outer wrapper to return an inner child must not bypass derivation via `theirs`."""
+    class _WrapDefaultAfter:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.with_default_schema(
+                core_schema.no_info_after_validator_function(lambda v: v, handler(source)),
+                default=1,
+            )
+
+    class _StripOuterWrapper:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            if inner['type'] == 'default':
+                return inner['schema']
+            assert inner['type'] == 'nullable'
+            return inner['schema']
+
+    # Baseline proof on BaseModel: constraint falls on function-after(union) and crashes with bare TypeError on int.
+    class _BMB1a(BaseModel):
+        x: Annotated[str | int, _WrapDefaultAfter(), _StripOuterWrapper(), PydanticField(pattern='^a')]
+
+    assert _BMB1a.model_validate({'x': 'abc'}).x == 'abc'
+    with pytest.raises(TypeError, match="Unable to apply constraint 'pattern'"):
+        _ = _BMB1a.model_validate({'x': 1})
+
+    with pytest.raises(TypeError, match=r'_BadB1aStrInt\.x attaches the constraint'):
+        class _BadB1aStrInt(SQLModelBase):
+            x: Annotated[str | int, _WrapDefaultAfter(), _StripOuterWrapper(), PydanticField(pattern='^a')]
+
+    with pytest.raises(TypeError, match=r'_BadB1aBoolInt\.x attaches the constraint'):
+        class _BadB1aBoolInt(SQLModelBase):
+            x: Annotated[bool | int, _WrapDefaultAfter(), _StripOuterWrapper(), Field(ge=10)]
+
+    # Same bypass through below_nullable=True: Hook1 returns nullable(default(after(union))), Hook2 returns nullable(after(union)).
+    class _WrapNullableDefaultAfter:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.with_default_schema(
+                    core_schema.no_info_after_validator_function(lambda v: v, handler(source)),
+                    default=1,
+                ),
+            )
+
+    def _unwrap_default(s: core_schema.CoreSchema) -> core_schema.CoreSchema:
+        if s['type'] == 'default':
+            return s['schema']
+        raise AssertionError(f"unexpected inner schema: {s['type']}")
+
+    class _StripInnerDefault:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            outer = handler(source)
+            assert outer['type'] == 'nullable'
+            return core_schema.nullable_schema(_unwrap_default(outer['schema']))
+
+    class _BMB1b(BaseModel):
+        x: Annotated[str | int, _WrapNullableDefaultAfter(), _StripInnerDefault(), PydanticField(pattern='^a')]
+
+    assert _BMB1b.model_validate({'x': 'abc'}).x == 'abc'
+    with pytest.raises(TypeError, match="Unable to apply constraint 'pattern'"):
+        _ = _BMB1b.model_validate({'x': 1})
+
+    with pytest.raises(TypeError, match=r'_BadB1bNullable\.x attaches the constraint'):
+        class _BadB1bNullable(SQLModelBase):
+            x: Annotated[str | int, _WrapNullableDefaultAfter(), _StripInnerDefault(), PydanticField(pattern='^a')]
+
+    # Single-hook Q1/Q3 bypass: stripping nullable or missing-sentinel (2.14) to return its inner child directly.
+    with pytest.raises(TypeError, match=r'_BadB1cStripNone\.x attaches the constraint'):
+        class _BadB1cStripNone(SQLModelBase):
+            x: Annotated[int | None, _StripOuterWrapper(), Field(ge=1)]
+
+    class _StripMissingIfWrapped:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            inner = handler(source)
+            if inner['type'] == 'missing-sentinel' and (wrapped := inner.get('schema')) is not None:
+                return wrapped
+            return inner
+
+    with pytest.raises(TypeError, match=r'_BadB1cStripUnset\.x attaches the constraint'):
+        class _BadB1cStripUnset(SQLModelBase):
+            x: Annotated[Unset | int, _StripMissingIfWrapped(), Field(ge=1)]
+
+
+def test_final13_b2_recursive_alias_with_nullable_hook_does_not_recurse_infinitely() -> None:
+    """Final13 B2: _non_null_part must carry followed refs back to _stands_for_union so recursive aliases do not hit RecursionError."""
+    class _BMB2(BaseModel):
+        x: _Final13RecNullableAfter
+
+    assert _BMB2.model_validate({'x': None}).x is None
+    assert _BMB2.model_validate({'x': 5}).x == 5
+    with pytest.raises(ValidationError):
+        _ = _BMB2.model_validate({'x': 0})
+
+    class _SMB2(SQLModelBase):
+        x: _Final13RecNullableAfter
+
+    assert _SMB2.model_validate({'x': None}).x is None
+    assert _SMB2.model_validate({'x': 5}).x == 5
+    with pytest.raises(ValidationError):
+        _ = _SMB2.model_validate({'x': 0})
+
+
+def test_final13_supplemental_guards() -> None:
+    """Final13 supplemental guards: validator json_schema_input_type, PlainSerializer return_type, inherited extra forward ref, defer_build reset across entry points, custom nullable ref."""
+    # @field_validator json_schema_input_type with union constraint is rejected
+    with pytest.raises(TypeError, match=r'_BadFVInputType\.x attaches the constraint'):
+        class _BadFVInputType(SQLModelBase):
+            x: int
+
+            @field_validator('x', mode='before', json_schema_input_type=Annotated[bool | int, Field(ge=1)])
+            @classmethod
+            def _coerce(cls, v: Any) -> int:
+                return int(v)
+
+    # PlainSerializer return_type with union constraint is rejected
+    with pytest.raises(TypeError, match=r'_BadPSReturnType\.x attaches the constraint'):
+        class _BadPSReturnType(SQLModelBase):
+            x: Annotated[int, PlainSerializer(lambda v: v, return_type=Annotated[bool | int, Field(ge=1)])]
+
+    # Inherited __pydantic_extra__ from extra='forbid' parent checked on extra='allow' child during model_rebuild()
+    class _ForbidParent(SQLModelBase):
+        __pydantic_extra__: dict[str, '_LocalExtraUnion']  # pyright: ignore[reportInvalidTypeForm]  # forward ref defined below for model_rebuild()
+
+    class _AllowChild(_ForbidParent):
+        model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(extra='allow')
+
+    assert not _AllowChild.__pydantic_complete__
+    _LocalExtraUnion = Annotated[bool | int, Field(ge=1)]
+    _ = _LocalExtraUnion
+    with pytest.raises(TypeError, match=r'_AllowChild\.__pydantic_extra__ attaches the constraint'):
+        _ = _AllowChild.model_rebuild()
+    assert not _AllowChild.__pydantic_complete__
+
+    # defer_build=True rejected model stays rejected across init, model_validate, and model_json_schema
+    class _DeferredBad(SQLModelBase):
+        model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_DeferredBad\.x attaches the constraint'):
+        _ = _DeferredBad(x=5)
+    with pytest.raises(TypeError, match=r'_DeferredBad\.x attaches the constraint'):
+        _ = _DeferredBad(x=5)
+    with pytest.raises(TypeError, match=r'_DeferredBad\.x attaches the constraint'):
+        _ = _DeferredBad.model_validate({'x': 5})
+    with pytest.raises(TypeError, match=r'_DeferredBad\.x attaches the constraint'):
+        _ = _DeferredBad.model_json_schema()
+
+    # Custom type returning nullable_schema WITH ref crashes BaseModel on None and is rejected; WITHOUT ref is allowed
+    class _CustomNullableRef:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = (source, handler)
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(lambda v: v, core_schema.int_schema()),
+                ref='final13_custom_nullable_ref',
+            )
+
+    class _BMCustomRef(BaseModel):
+        x: Annotated[_CustomNullableRef, Field(ge=1)]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMCustomRef.model_validate({'x': None})
+
+    with pytest.raises(TypeError, match=r'_BadCustomNullableRef\.x attaches the constraint'):
+        class _BadCustomNullableRef(SQLModelBase):
+            x: Annotated[_CustomNullableRef, Field(ge=1)]
+
+    class _CustomNullablePlain:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = (source, handler)
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(lambda v: v, core_schema.int_schema()),
+            )
+
+    class _GoodCustomNullablePlain(SQLModelBase):
+        x: Annotated[_CustomNullablePlain, Field(ge=1)]
+
+    assert _GoodCustomNullablePlain.model_validate({'x': None}).x is None
+    assert _GoodCustomNullablePlain.model_validate({'x': 5}).x == 5
+
+
+
 
 
