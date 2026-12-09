@@ -129,6 +129,8 @@ type _Pair5StrGenericGood[T] = 'list[T]'
 type _Pair5StrGenericBad[T] = "Annotated[T | bool, Field(ge=10)]"
 type _Pair5StrGenericConstrained[T] = "Annotated[T, Field(ge=10)]"
 type _Pair5StrRec = 'int | list[_Pair5StrRec]'
+type _Pair5UnresAlias = '_Pair5NeverDefinedAlias'
+type _Pair5PartialUnresAlias = tuple['_Pair5NeverDefinedAlias2', int]
 _Pair5IntName = int
 _Pair5SameIntTV = TypeVar('_Pair5SameIntTV', '_Pair5IntName', 'int')
 type _Pair5SameIntAlias = _Pair5SameIntTV
@@ -1643,5 +1645,26 @@ def test_pair5_b1_unevaluated_forward_ref_in_callable_and_opaque_generic_typevar
     assert _GoodArbTV.__pydantic_complete__ is True
     inst = _ArbGeneric()
     assert _GoodArbTV(x=inst).x is inst
+
+    # Direct Callable referencing an alias whose value does not resolve (_expand_alias fallback)
+    class _GoodCallableUnresAlias(SQLModelBase):
+        cb1: Callable[..., _Pair5UnresAlias]
+        cb2: Callable[..., _Pair5PartialUnresAlias]
+
+    assert _GoodCallableUnresAlias.__pydantic_complete__ is True
+    assert _GoodCallableUnresAlias(cb1=lambda: 1, cb2=lambda: (1, 2)).cb1() == 1
+
+    # Partial / unresolvable union members inside Callable TypeVar bound (must terminate, not recurse infinitely)
+    TVPartialUnionInt = TypeVar('TVPartialUnionInt', bound=Callable[..., Union['_Pair5NeverDefined4', 'int']])
+    TVPartialUnionNone = TypeVar('TVPartialUnionNone', bound=Callable[..., Union['_Pair5NeverDefined4', 'None']])
+    TVUnresUnion = TypeVar('TVUnresUnion', bound=Callable[..., Union['_Pair5NeverDefined4', '_Pair5NeverDefined5']])
+
+    class _GoodPartialUnions(SQLModelBase):
+        a: TVPartialUnionInt
+        b: TVPartialUnionNone
+        c: TVUnresUnion
+
+    assert _GoodPartialUnions.__pydantic_complete__ is True
+    assert _GoodPartialUnions(a=lambda: 1, b=lambda: None, c=lambda: 2).a() == 1
 
 
