@@ -6251,4 +6251,170 @@ def test_final15_r3_live_ref_nested_nullable_and_recursive_guards() -> None:
             x: Annotated[_Final15RecInt, AfterValidator(lambda v: v), Field(ge=1)]
 
 
+class _Final15R4MakeIntRef:
+    def __init__(self, ref: str) -> None:
+        self._ref: str = ref
+
+    def __get_pydantic_core_schema__(
+        self, source: Any, handler: GetCoreSchemaHandler,
+    ) -> core_schema.CoreSchema:
+        _ = handler(source)
+        return core_schema.int_schema(ref=self._ref)
+
+
+type _Final15R4OuterAfterDirect = Annotated[int, _Final15R4MakeIntRef('f15-r4-direct'), AfterValidator(lambda v: v)]
+type _Final15R4OuterAfterNested = Annotated[int, _Final15R4MakeIntRef('f15-r4-nested'), AfterValidator(lambda v: v)]
+type _Final15R4InnerWrapped = Annotated[int, _Final15R4MakeIntRef('f15-r4-inner')]
+
+
+def test_final15_r4_b1_alias_wrapping_after_validator_over_fixed_ref_rejected() -> None:
+    """R4-B1: a type alias whose body is AfterValidator(fixed_ref) crashes at runtime when fixed_ref is overwritten to union."""
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    # 1. Direct Field(ge=1) on OuterAfterDirect + later union overwrite
+    class _BMDirect(BaseModel):
+        x: tuple[
+            Annotated[_Final15R4OuterAfterDirect, Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r4-direct')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMDirect.model_validate({'x': ('abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SMDirect\.x attaches the constraint'):
+        class _SMDirect(SQLModelBase):
+            x: tuple[
+                Annotated[_Final15R4OuterAfterDirect, Field(ge=1)],
+                Annotated[int, _MakeUnionRef('f15-r4-direct')],
+            ]
+
+    # 2. OuterAfterNested wrapped in a second AfterValidator + later union overwrite
+    class _BMNested(BaseModel):
+        x: tuple[
+            Annotated[_Final15R4OuterAfterNested, AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r4-nested')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMNested.model_validate({'x': ('abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SMNested\.x attaches the constraint'):
+        class _SMNested(SQLModelBase):
+            x: tuple[
+                Annotated[_Final15R4OuterAfterNested, AfterValidator(lambda v: v), Field(ge=1)],
+                Annotated[int, _MakeUnionRef('f15-r4-nested')],
+            ]
+
+
+def test_final15_r4_obtained_refs_edge_and_container_guards() -> None:
+    """R4 guards: same-source generate_schema, resolve_ref_schema into AfterValidator, redirected ref, container items ref."""
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    # 1. handler(source) + handler.generate_schema(source) on same alias
+    class _BothCallsSameSource:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.no_info_after_validator_function(lambda v: v, handler.generate_schema(source))
+
+    class _SMBothOk(SQLModelBase):
+        x: Annotated[_Final15PlainInt, _BothCallsSameSource(), Field(ge=1)]
+
+    assert _SMBothOk.model_validate({'x': 5}).x == 5
+
+    with pytest.raises(TypeError, match=r'_SMBothBad\.x attaches the constraint'):
+        class _SMBothBad(SQLModelBase):
+            x: Annotated[_Final15Union, _BothCallsSameSource(), Field(ge=1)]
+
+    # 2. Ref obtained via resolve_ref_schema wrapped in AfterValidator + later union overwrite
+    class _ResolveThenAfter:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            d = handler.resolve_ref_schema(s)
+            return core_schema.no_info_after_validator_function(lambda v: v, d)
+
+    class _BMResolveAfter(BaseModel):
+        x: tuple[
+            Annotated[_Final15R4InnerWrapped, _ResolveThenAfter(), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r4-inner')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMResolveAfter.model_validate({'x': ('abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SMResolveAfter\.x attaches the constraint'):
+        class _SMResolveAfter(SQLModelBase):
+            x: tuple[
+                Annotated[_Final15R4InnerWrapped, _ResolveThenAfter(), Field(ge=1)],
+                Annotated[int, _MakeUnionRef('f15-r4-inner')],
+            ]
+
+    # 3. Self-generated ref redirected in place to obtained ref + later union overwrite
+    class _RedirectSelfRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            other: Any = handler.generate_schema(_Final15PlainInt)
+            other['schema_ref'] = s['schema_ref'] if s['type'] == 'definition-ref' else ''
+            return core_schema.no_info_after_validator_function(lambda v: v, other)
+
+    class _BMRedir(BaseModel):
+        x: tuple[
+            Annotated[int, _Final15R4MakeIntRef('f15-r4-redir'), _RedirectSelfRef(), Field(ge=1)],
+            Annotated[int, _MakeUnionRef('f15-r4-redir')],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMRedir.model_validate({'x': ('abc', 'abc')})
+
+    with pytest.raises(TypeError, match=r'_SMRedir\.x attaches the constraint'):
+        class _SMRedir(SQLModelBase):
+            x: tuple[
+                Annotated[int, _Final15R4MakeIntRef('f15-r4-redir'), _RedirectSelfRef(), Field(ge=1)],
+                Annotated[int, _MakeUnionRef('f15-r4-redir')],
+            ]
+
+    # 4. Container items_schema ref vs value-chain obtained_refs (kills _mentioned_refs mutation)
+    class _ListSourceParsesRawSize:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.no_info_after_validator_function(
+                lambda v: int(v),
+                handler.generate_schema(_Final15RawSize),
+            )
+
+    class _BMListRaw(BaseModel):
+        x: Annotated[list[_Final15RawSize], _ListSourceParsesRawSize(), Field(ge=1)]
+
+    assert _BMListRaw.model_validate({'x': '42'}).x == 42
+
+    class _SMListRaw(SQLModelBase):
+        x: Annotated[list[_Final15RawSize], _ListSourceParsesRawSize(), Field(ge=1)]
+
+    assert _SMListRaw.model_validate({'x': '42'}).x == 42
+
+
+
 
