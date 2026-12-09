@@ -514,9 +514,9 @@ if _missing_methods := [name for name in _GENERATE_SCHEMA_METHODS if not callabl
     )
 
 
-def _value_schemas(schema: pydantic_core_schema.CoreSchema) -> Iterator[pydantic_core_schema.CoreSchema]:
+def _value_children(schema: pydantic_core_schema.CoreSchema) -> list[pydantic_core_schema.CoreSchema]:
     """
-    ``schema`` and, depth first, every schema it hands the whole value to.
+    The schemas ``schema`` hands the whole value to.
 
     That is the ``'schema'`` a wrapper wraps (``nullable``, ``default``,
     ``function-before`` / ``-after`` / ``-wrap``, ...), the ``steps`` of a
@@ -524,18 +524,23 @@ def _value_schemas(schema: pydantic_core_schema.CoreSchema) -> Iterator[pydantic
     items, fields or choices of a container or union: those get parts of the
     value. Definition references are not followed.
     """
-    yield schema
+    children: list[pydantic_core_schema.CoreSchema] = []
     if 'schema' in schema and (inner := schema.get('schema')) is not None:
-        yield from _value_schemas(inner)
+        children.append(inner)
     if schema['type'] == 'chain':
-        for step in schema['steps']:
-            yield from _value_schemas(step)
+        children.extend(schema['steps'])
     elif schema['type'] == 'json-or-python':
-        yield from _value_schemas(schema['json_schema'])
-        yield from _value_schemas(schema['python_schema'])
+        children.extend((schema['json_schema'], schema['python_schema']))
     elif schema['type'] == 'lax-or-strict':
-        yield from _value_schemas(schema['lax_schema'])
-        yield from _value_schemas(schema['strict_schema'])
+        children.extend((schema['lax_schema'], schema['strict_schema']))
+    return children
+
+
+def _value_schemas(schema: pydantic_core_schema.CoreSchema) -> Iterator[pydantic_core_schema.CoreSchema]:
+    """``schema`` and, depth first, every schema it hands the whole value to (``_value_children``)."""
+    yield schema
+    for child in _value_children(schema):
+        yield from _value_schemas(child)
 
 
 class _Declared(NamedTuple):
@@ -588,9 +593,20 @@ def _result_schema(schema: pydantic_core_schema.CoreSchema) -> pydantic_core_sch
     return None
 
 
-def _shape(schema: pydantic_core_schema.CoreSchema) -> tuple[tuple[int, str], ...]:
-    """The identity and type of every schema in ``_value_schemas(schema)``, to tell whether a hook changed ``schema`` in place."""
-    return tuple((id(node), node['type']) for node in _value_schemas(schema))
+class _Node(NamedTuple):
+    """One schema of a value chain as it was: its type and the identity of the schemas it handed the value to."""
+
+    schema: pydantic_core_schema.CoreSchema
+    type: str
+    children: tuple[int, ...]
+
+
+def _shape(schema: pydantic_core_schema.CoreSchema) -> tuple[_Node, ...]:
+    """Every schema in ``_value_schemas(schema)`` as it is now, to tell later which of them a hook changed in place."""
+    return tuple(
+        _Node(node, node['type'], tuple(id(child) for child in _value_children(node)))
+        for node in _value_schemas(schema)
+    )
 
 
 class _Obtained(NamedTuple):
@@ -599,8 +615,10 @@ class _Obtained(NamedTuple):
     requested: Any
     """The type the hook asked for."""
     schema: pydantic_core_schema.CoreSchema
-    shape: tuple[tuple[int, str], ...]
+    shape: tuple[_Node, ...]
     """``_shape(schema)`` when the hook obtained it."""
+    frozen: pydantic_core_schema.CoreSchema
+    """A copy of the value chain as obtained, for judging it after the hook changed ``schema`` in place (``_ConstraintRecorder._frozen``)."""
 
 
 class _TracedHandler(CallbackGetCoreSchemaHandler):
@@ -609,38 +627,54 @@ class _TracedHandler(CallbackGetCoreSchemaHandler):
 
     Every way a hook can obtain one is kept: ``handler(type)`` (the inner
     schema, with the metadata in front applied), ``handler.generate_schema(type)``,
-    and ``handler.resolve_ref_schema(schema)`` on one of those (the definition a
-    reference stands for, kept with the type the reference was obtained for).
-    Only those for the hook's declared type are what the hook made its schema
-    out of; the caller tells them apart. ``PlainValidator`` generates its
-    ``json_schema_input_type`` too (``Any`` by default), a hook may inspect
-    another type first, or build its schema from another one (``handler(str)``
-    on ``str | int``) -- which turns the declared union into one type and is
-    reported as such (see ``_ConstraintRecorder``).
+    and ``handler.resolve_ref_schema(ref)`` on a reference found in one of
+    those or copied from it (the definition it stands for, kept with the type
+    that one was obtained for). Only those for the hook's declared type are
+    what the hook made its schema out of; the caller tells them apart.
+    ``PlainValidator`` generates its ``json_schema_input_type`` too (``Any`` by
+    default), a hook may inspect another type first, or build its schema from
+    another one (``handler(str)`` on ``str | int``) -- which turns the declared
+    union into one type and is reported as such (see ``_ConstraintRecorder``).
+    ``freeze`` copies each one as obtained (``_Obtained.frozen``).
     """
 
-    def __init__(self, handler: GetCoreSchemaHandler, generator: GenerateSchema) -> None:
+    def __init__(
+            self,
+            handler: GetCoreSchemaHandler,
+            generator: GenerateSchema,
+            freeze: typing.Callable[[pydantic_core_schema.CoreSchema], pydantic_core_schema.CoreSchema],
+    ) -> None:
         obtained: list[_Obtained] = []
 
         def call(source: Any) -> pydantic_core_schema.CoreSchema:
             schema = handler(source)
-            obtained.append(_Obtained(source, schema, _shape(schema)))
+            obtained.append(_Obtained(source, schema, _shape(schema), freeze(schema)))
             return schema
 
         super().__init__(call, generator)
         self.obtained: list[_Obtained] = obtained
+        self._freeze: typing.Callable[[pydantic_core_schema.CoreSchema], pydantic_core_schema.CoreSchema] = freeze
 
     @typing.override
     def generate_schema(self, source_type: Any, /) -> pydantic_core_schema.CoreSchema:
         schema = super().generate_schema(source_type)
-        self.obtained.append(_Obtained(source_type, schema, _shape(schema)))
+        self.obtained.append(_Obtained(source_type, schema, _shape(schema), self._freeze(schema)))
         return schema
 
     @typing.override
     def resolve_ref_schema(self, maybe_ref_schema: pydantic_core_schema.CoreSchema) -> pydantic_core_schema.CoreSchema:
         schema = super().resolve_ref_schema(maybe_ref_schema)
-        if (of := next((entry for entry in self.obtained if entry.schema is maybe_ref_schema), None)) is not None:
-            self.obtained.append(_Obtained(of.requested, schema, _shape(schema)))
+        if maybe_ref_schema['type'] == 'definition-ref':
+            ref = maybe_ref_schema['schema_ref']
+            of = next(
+                (
+                    entry for entry in self.obtained
+                    if any(node.schema['type'] == 'definition-ref' and node.schema['schema_ref'] == ref for node in entry.shape)
+                ),
+                None,
+            )
+            if of is not None:
+                self.obtained.append(_Obtained(of.requested, schema, _shape(schema), self._freeze(schema)))
         return schema
 
 
@@ -709,17 +743,17 @@ with warnings.catch_warnings():
         - a schema made out of one that stands for a union: a validator or
           custom type wrapping it (``_get_wrapped_inner_schema``; every schema
           the hook obtains through its handler for its declared type counts,
-          including a definition it resolves a reference to), or the check of
-          a constraint applied before. When the hook's schema is a
+          including a definition it resolves a reference in it to, each judged
+          as it was when obtained, should the hook change it in place), or the
+          check of a constraint applied before. When the hook's schema is a
           ``nullable``, Pydantic applies the constraint to the schema inside
           it, which is made out of what the hook obtained if it hands the value
           to that whole (``nullable(before(handler(source)))``), and otherwise
           out of its non-``None`` part (a copy, a rebuilt schema). A hook that
           builds its schema without obtaining one (``PlainValidator`` when
-          Pydantic cannot generate the declared type), or changes what it
-          obtained in place, is judged, once a constraint is applied to it, by
-          the declared type generated with arbitrary types allowed
-          (``_generates_union``).
+          Pydantic cannot generate the declared type) is judged, once a
+          constraint is applied to it, by the declared type generated with
+          arbitrary types allowed (``_generates_union``).
 
         ``nullable`` itself is not reported: Pydantic applies the constraint to
         the inner schema instead and calls ``_apply_single_annotation`` again
@@ -851,7 +885,7 @@ with warnings.catch_warnings():
                     get_inner_schema, annotation, pydantic_js_annotation_functions,
                     check_unsupported_field_info_attributes,
                 )
-            traced = _TracedHandler(get_inner_schema, self)
+            traced = _TracedHandler(get_inner_schema, self, self._frozen)
             wrapped = super()._get_wrapped_inner_schema(
                 traced, annotation, pydantic_js_annotation_functions, check_unsupported_field_info_attributes,
             )
@@ -860,11 +894,7 @@ with warnings.catch_warnings():
                 start = len(traced.obtained)  # this call's, when Pydantic calls the hook more than once
                 schema = wrapped(source)
                 mine = [entry for entry in traced.obtained[start:] if entry.requested == source]
-                # A hook that changed what it obtained in place (``s['schema'] = after(f, s['schema'])``) no longer
-                # returns what Pydantic made: it is judged by its declared type, as one that obtained nothing.
-                changed = any(_shape(entry.schema) != entry.shape for entry in mine)
-                obtained = () if changed else tuple(entry.schema for entry in mine)
-                declared = None if obtained else _Declared(
+                declared = None if mine else _Declared(
                     source,
                     self.model_type_stack.get(),
                     self.field_name_stack.get(),
@@ -875,9 +905,15 @@ with warnings.catch_warnings():
                 # the schema inside them. That one is made out of what the hook obtained when it hands the value to
                 # it whole (``nullable(before(handler(source)))``, ``nullable(chain([handler(source), ...]))``), and
                 # otherwise out of its non-``None`` part (``deepcopy(handler(source))``, ``nullable(int_schema())``).
-                # The schemas the obtained ones hand the value to are theirs, not the hook's
-                # (``handler(source).copy()`` shares them).
-                theirs = {id(node) for made in obtained for node in _value_schemas(made)}
+                # What was obtained is judged as it was obtained (``_Obtained.frozen``): the hook may have changed it
+                # in place (``s['schema'] = after(f, s['schema'])``, ``s.clear(); s.update(...)``). The schemas the
+                # obtained ones hand the value to are theirs, not the hook's (``handler(source).copy()`` shares
+                # them), as long as the hook left them as they were.
+                theirs = {
+                    id(node.schema) for entry in mine for node in entry.shape
+                    if node.schema['type'] == node.type
+                    and tuple(id(child) for child in _value_children(node.schema)) == node.children
+                }
                 below_nullable = False
                 for node in _value_schemas(schema):  # depth first: below a ``nullable`` comes its inner schema
                     if id(node) in theirs:
@@ -886,14 +922,41 @@ with warnings.catch_warnings():
                         below_nullable = True
                         continue
                     if node['type'] not in _UNION_SCHEMA_TYPES:
-                        wraps_obtained = any(below is made for below in _value_schemas(node) for made in obtained)
+                        wraps_obtained = any(below is entry.schema for below in _value_schemas(node) for entry in mine)
                         self._derivations[id(node)] = _Derivation(
-                            node, obtained, non_null=below_nullable and not wraps_obtained, declared=declared,
+                            node,
+                            tuple(entry.frozen for entry in mine),
+                            non_null=below_nullable and not wraps_obtained,
+                            declared=declared,
                         )
                     break
                 return schema
 
             return CallbackGetCoreSchemaHandler(recorded, self)
+
+        def _frozen(self, schema: pydantic_core_schema.CoreSchema) -> pydantic_core_schema.CoreSchema:
+            """
+            A copy of ``schema``'s value chain (``_value_schemas``) as it is now: what a hook obtained, kept should the hook change it in place.
+
+            Each schema of the chain is copied, the copy of one recorded as a
+            derivation recorded as the same derivation; everything else (items,
+            fields, choices, functions) is shared.
+            """
+            copied = copy.copy(schema)
+            derivation = self._derivations.get(id(schema))
+            if derivation is not None and derivation.schema is schema:
+                self._derivations[id(copied)] = derivation._replace(schema=copied)
+            if 'schema' in copied and (inner := copied.get('schema')) is not None:
+                copied['schema'] = self._frozen(inner)
+            if copied['type'] == 'chain':
+                copied['steps'] = [self._frozen(step) for step in copied['steps']]
+            elif copied['type'] == 'json-or-python':
+                copied['json_schema'] = self._frozen(copied['json_schema'])
+                copied['python_schema'] = self._frozen(copied['python_schema'])
+            elif copied['type'] == 'lax-or-strict':
+                copied['lax_schema'] = self._frozen(copied['lax_schema'])
+                copied['strict_schema'] = self._frozen(copied['strict_schema'])
+            return copied
 
         def _generates_union(self, declared: _Declared, non_null: bool) -> bool:
             """
