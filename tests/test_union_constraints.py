@@ -3396,4 +3396,75 @@ def test_final8_r2_guards() -> None:
         _ = _GoodNB1(x=0)
 
 
+type _Final9NullInt = int | None
+
+
+def test_final9_supplemental_guards() -> None:
+    """Final9 supplemental guards: Json[T], serializer return_type, unpack-ref hook, 3-member table union, builtin field_types."""
+    # 1. Json[T]: Json[int | None] and Json[bool | int] rejected; Json[int] allowed
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadJsonNull(SQLModelBase):
+            x: Annotated[Json[int | None], Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadJsonUnion(SQLModelBase):
+            x: Annotated[Json[bool | int], Field(ge=1)]
+
+    class _GoodJsonInt(SQLModelBase):
+        x: Annotated[Json[int], Field(ge=1)]
+
+    assert _GoodJsonInt.model_validate({'x': '5'}).x == 5
+    with pytest.raises(ValidationError):
+        _ = _GoodJsonInt.model_validate({'x': '0'})
+
+    # 2. Serializer return_type attaching a constraint to a union is rejected
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadSerializerReturnType(SQLModelBase):
+            x: Annotated[int, PlainSerializer(lambda v: v, return_type=Annotated[bool | int, Field(ge=10)])]
+
+    # 3. Hook returning handler.resolve_ref_schema(handler(source)) directly on nullable alias
+    #    (still carries ref -> converted back to definition-ref -> runtime bare TypeError on None)
+    class _UnpackRefOnly:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'resolve_ref_schema'):
+                return core_schema.int_schema()
+            return handler.resolve_ref_schema(handler(source))
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadUnpackRef(SQLModelBase):
+            x: Annotated[_Final9NullInt, _UnpackRefOnly(), Field(ge=1)]
+
+    # 4. Table classes: X | None where X itself puts constraint on union is rejected;
+    #    3-member union with None keeps member constraints and preserves bool/None/int validation
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadTableUnionInOptional(SQLModelBase, table=True):
+            id: int | None = Field(default=None, primary_key=True)
+            x: Annotated[bool | int, Field(ge=10, sa_type=JSON)] | None = None
+
+    class _GoodTableThreeMember(SQLModelBase, table=True):
+        id: int | None = Field(default=None, primary_key=True)
+        x: Annotated[int, Field(ge=10)] | bool | None = Field(default=None, sa_type=JSON)
+
+    assert _GoodTableThreeMember.model_validate({'x': True}).x is True
+    assert _GoodTableThreeMember.model_validate({'x': None}).x is None
+    assert _GoodTableThreeMember.model_validate({'x': 15}).x == 15
+    with pytest.raises(ValidationError):
+        _ = _GoodTableThreeMember.model_validate({'x': 5})
+
+    # 5. Library field_types aliases combined with | None / Unset | / bool | never false-positive
+    class _GoodLibraryAliases(SQLModelBase):
+        s_opt: Str64 | None = None
+        s_unset: Unset | Str64 = Unset
+        s_bool: bool | Str64 = True
+        big_opt: PositiveBigInt | None = None
+        dec_opt: NonNegativeWriteDecimal38_18 | None = None
+        dec_unset: Unset | NonNegativeWriteDecimal38_18 = Unset
+
+    inst = _GoodLibraryAliases()
+    assert inst.s_opt is None
+    assert inst.s_unset is Unset
+    assert inst.s_bool is True
+
+
+
 
