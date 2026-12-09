@@ -4318,7 +4318,7 @@ def test_final11_supplemental_guards() -> None:
 
 def test_final11_b1_model_serializer_union_constraint_rejected() -> None:
     """Final11 B1: @model_serializer return_type generates a core schema via _apply_model_serializers and must be checked."""
-    with pytest.raises(TypeError, match='attaches the constraint'):
+    with pytest.raises(TypeError, match=r'_BadMSAnn\._ser attaches the constraint'):
         class _BadMSAnn(SQLModelBase):
             x: int = 1
 
@@ -4326,42 +4326,57 @@ def test_final11_b1_model_serializer_union_constraint_rejected() -> None:
             def _ser(self) -> Annotated[bool | int, Field(ge=10)]:
                 return True
 
-    with pytest.raises(TypeError, match='attaches the constraint'):
+    with pytest.raises(TypeError, match=r'_BadMSKwarg\._ser_kw attaches the constraint'):
         class _BadMSKwarg(SQLModelBase):
             x: int = 1
 
             @model_serializer(return_type=Annotated[bool | int, Field(ge=10)])
-            def _ser(self) -> Any:
+            def _ser_kw(self) -> Any:
                 return True
 
-    with pytest.raises(TypeError, match='attaches the constraint'):
+    with pytest.raises(TypeError, match=r'_BadMSWrap\._ser_wrap attaches the constraint'):
         class _BadMSWrap(SQLModelBase):
             x: int = 1
 
-            @model_serializer(mode='wrap')
-            def _ser(self, handler: Any) -> Annotated[Unset | int, Field(ge=1)]:
+            @model_serializer(mode='wrap', when_used='json')
+            def _ser_wrap(self, handler: Any, info: Any) -> Annotated[Unset | int, Field(ge=1)]:
+                _ = info
                 return handler(self)
 
     class _BadMSFwd(SQLModelBase):
         x: int = 1
 
         @model_serializer
-        def _ser(self) -> 'Annotated[_Final11MSFwd, Field(ge=10)]':  # pyright: ignore[reportUndefinedVariable]
+        def _ser_fwd(self) -> 'Annotated[_Final11MSFwd, Field(ge=10)]':  # pyright: ignore[reportUndefinedVariable]
             return True
 
-    with pytest.raises(TypeError, match='attaches the constraint'):
+    with pytest.raises(TypeError, match=r'_BadMSFwd\._ser_fwd attaches the constraint'):
         _ = _BadMSFwd.model_rebuild(_types_namespace={'_Final11MSFwd': bool | int})
     assert _BadMSFwd.__pydantic_complete__ is False
 
-    # Valid controls: nullable single-member return_type allowed; subclass overriding bad deferred parent's serializer allowed
-    class _GoodMSNullable(SQLModelBase):
+    # defer_build=True with bad @model_serializer fails on first use and stays incomplete
+    class _BadMSDeferred(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
         x: int = 1
 
         @model_serializer
-        def _ser(self) -> Annotated[int | None, Field(ge=1)]:
+        def _ser_def(self) -> Annotated[bool | int, Field(ge=10)]:
+            return True
+
+    with pytest.raises(TypeError, match=r'_BadMSDeferred\._ser_def attaches the constraint'):
+        _ = _BadMSDeferred(x=1)
+    assert _BadMSDeferred.__pydantic_complete__ is False
+
+    # Valid controls: nullable single-member return_type with when_used + info_arg; subclass overriding bad deferred parent
+    class _GoodMSNullable(SQLModelBase):
+        x: int = 1
+
+        @model_serializer(when_used='json')
+        def _ser(self, info: Any) -> Annotated[int | None, Field(ge=1)]:
+            _ = info
             return self.x
 
-    assert _GoodMSNullable(x=5).model_dump() == 5
+    assert _GoodMSNullable(x=5).model_dump(mode='json') == 5
 
     class _BadMSDeferredParent(SQLModelBase):
         model_config = SQLModelExtConfig(defer_build=True)
@@ -4379,6 +4394,69 @@ def test_final11_b1_model_serializer_union_constraint_rejected() -> None:
             return self.x
 
     assert _GoodMSOverrideChild(x=5).model_dump() == 5
+
+    # Subclass inheriting bad deferred parent's serializer without overriding is rejected
+    with pytest.raises(TypeError, match=r'_BadMSInheritChild\._ser attaches the constraint'):
+        class _BadMSInheritChild(_BadMSDeferredParent):
+            model_config = SQLModelExtConfig(defer_build=False)
+
+    # Subclass overriding good parent's serializer with bad one reports the child's active serializer name
+    with pytest.raises(TypeError, match=r'_BadMSOverrideChild\._ser_bad attaches the constraint'):
+        class _BadMSOverrideChild(_GoodMSNullable):
+            @model_serializer
+            def _ser_bad(self) -> Annotated[bool | int, Field(ge=10)]:
+                return True
+
+    # Table class & partial=True also check @model_serializer
+    with pytest.raises(TypeError, match=r'_BadMSTable\._ser_tbl attaches the constraint'):
+        class _BadMSTable(SQLModelBase, table=True):
+            __tablename__ = 'final11_bad_ms_table'  # pyright: ignore[reportAssignmentType]
+            id: int | None = Field(default=None, primary_key=True)
+
+            @model_serializer
+            def _ser_tbl(self) -> Annotated[bool | int, Field(ge=10)]:
+                return True
+
+    with pytest.raises(TypeError, match=r'_BadMSPartial\._ser_p attaches the constraint'):
+        class _BadMSPartial(_GoodMSNullable, partial=True):
+            @model_serializer
+            def _ser_p(self) -> Annotated[bool | int, Field(ge=10)]:
+                return True
+
+    # Cross-module inherited @model_serializer resolving private alias from parent's module globals
+    mod_ms = types.ModuleType('_final11_mod_ms')
+    sys.modules['_final11_mod_ms'] = mod_ms
+    try:
+        exec(
+            'from typing import Annotated\n'
+            'from pydantic import Field, model_serializer\n'
+            'from sqlmodel_ext import SQLModelBase, SQLModelExtConfig\n'
+            '_ModOk = Annotated[int | None, Field(ge=1)]\n'
+            '_ModBad = Annotated[bool | int, Field(ge=10)]\n'
+            'class ParentOk(SQLModelBase):\n'
+            '    x: int = 1\n'
+            '    @model_serializer\n'
+            '    def _ser(self) -> "_ModOk":\n'
+            '        return self.x\n'
+            'class ParentBadDef(SQLModelBase):\n'
+            '    model_config = SQLModelExtConfig(defer_build=True)\n'
+            '    x: int = 1\n'
+            '    @model_serializer\n'
+            '    def _ser(self) -> "_ModBad":\n'
+            '        return True\n',
+            mod_ms.__dict__,
+        )
+
+        class _CrossModChildOk(mod_ms.ParentOk):  # pyright: ignore[reportUntypedBaseClass]
+            y: int = 2
+
+        assert _CrossModChildOk(x=3).model_dump() == 3
+
+        with pytest.raises(TypeError, match=r'_CrossModChildBad\._ser attaches the constraint'):
+            class _CrossModChildBad(mod_ms.ParentBadDef):  # pyright: ignore[reportUntypedBaseClass]
+                model_config = SQLModelExtConfig(defer_build=False)
+    finally:
+        _ = sys.modules.pop('_final11_mod_ms', None)
 
 
 
