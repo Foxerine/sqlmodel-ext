@@ -2734,6 +2734,96 @@ def test_pair9_r2_b2_plain_validator_generic_alias_final_typevar_opaque_union_re
             x: Annotated[_Pair9R2OpaqueTV, PlainValidator(lambda v: 1), Field(ge=1)]  # pyright: ignore[reportGeneralTypeIssues]  # standalone constrained TypeVar handled by Pydantic
 
 
+# ==================== Pair9 Round 3: supplemental guards (R3-M3) & R3-B1/R3-B2 repros ====================
+
+
+type _Pair9R3StrOpaqueNull = '_Pair9Opaque | None'
+
+
+class _Pair9R3CountingNoCall:
+    calls: int = 0
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+        _Pair9R3CountingNoCall.calls += 1
+        return core_schema.no_info_plain_validator_function(lambda v: v)
+
+
+type _Pair9R3RecValid = Annotated[_Pair9R3RecValid, _Pair9R3CountingNoCall()]
+
+
+def test_pair9_r3_supplemental_guards() -> None:
+    """Pair9 R3 guards: kills R3-M3 (model_type_stack & field_name_stack in _generates_union), non-union arbitrary types & string alias under PlainValidator."""
+    # 1. Kills R3-M3 (model_type_stack): Self | Opaque under PlainValidator + ge=1
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadSelfOpaque(SQLModelBase):
+            x: Annotated[Self | _Pair9Opaque, PlainValidator(lambda v: 1), Field(ge=1)]
+
+    # 2. Kills R3-M3 (field_name_stack): hook reading handler.field_name inside union with Opaque under PlainValidator + ge=1
+    class _NeedsFieldName:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if handler.field_name != 'target_field':
+                raise RuntimeError(f'bad field_name: {handler.field_name!r}')
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()])
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadFieldNameOpaque(SQLModelBase):
+            target_field: Annotated[_NeedsFieldName | _Pair9Opaque, PlainValidator(lambda v: 1), Field(ge=1)]
+
+    # 3. _generates_union non-FP guards (non-union arbitrary type, list containing arbitrary union) & string-valued alias FN guard
+    class _GoodPlainArb(SQLModelBase):
+        x: Annotated[_Pair9Opaque, PlainValidator(lambda v: 1), Field(ge=1)]
+        y: Annotated[list[_Pair9Opaque | int], PlainValidator(lambda v: [1]), Field(min_length=1)]
+
+    assert _GoodPlainArb(x='a', y='b').x == 1
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadStrOpaqueNull(SQLModelBase):
+            x: Annotated[_Pair9R3StrOpaqueNull, PlainValidator(lambda v: None), Field(ge=1)]
+
+
+def test_pair9_r3_b1_no_unbounded_probe_recursion_on_recursive_hook() -> None:
+    """R3-B1: recursive alias with a no-call hook must not trigger unbounded _generates_union recursion (~80 nested probes until RecursionError)."""
+    _Pair9R3CountingNoCall.calls = 0
+
+    class _ValidRecHook(SQLModelBase):
+        x: _Pair9R3RecValid
+
+    assert _ValidRecHook.__pydantic_complete__ is True
+    assert _Pair9R3CountingNoCall.calls <= 4
+
+
+def test_pair9_r3_b2_nullable_before_copied_or_rebuilt_union_rejected() -> None:
+    """R3-B2: below outer nullable, a wrapper around a deep-copied or freshly constructed union must still be rejected."""
+    class _NullableWrap:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(lambda v: v, handler(source)),
+            )
+
+    class _DeepCopyHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return copy.deepcopy(handler(source))
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadNullableDeepCopyUnion(SQLModelBase):
+            x: Annotated[bool | int, _NullableWrap(), _DeepCopyHook(), Field(ge=10)]
+
+    class _RebuildNullableBefore:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(
+                    lambda v: v,
+                    core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()]),
+                ),
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadRebuiltNullableBefore(SQLModelBase):
+            x: Annotated[bool | int, _RebuildNullableBefore(), Field(ge=10)]
+
+
+
 
 
 
