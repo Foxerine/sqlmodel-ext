@@ -813,11 +813,12 @@ with warnings.catch_warnings():
           ``ref`` gets back a reference to it; its schema is the definition
           (not so for a reference to a definition it obtained, which is
           shared). A hook may give the same ``ref`` to its schema in several
-          places, each replacing the definition: a reference is judged by what
-          its definition was made out of where it was used, and by the
-          definition the value is validated with -- the one when a constraint
-          was applied to it (Pydantic constrains a copy), otherwise the last one
-          (``_Meaning``). When the hook's schema is a ``nullable``, Pydantic applies
+          places, each replacing the definition, and may change a definition it
+          resolved in place: a reference is judged by what its definition was
+          where it was first used (kept as it was then), and by the definition
+          the value is validated with -- a copy of the one when a constraint
+          was applied to it (as Pydantic constrains a copy), otherwise the last
+          one (``_Meaning``). When the hook's schema is a ``nullable``, Pydantic applies
           the constraint to the schema inside it, which is made out of what the
           hook obtained if a ``nullable`` is left below it -- what it obtained,
           a copy, a definition of ``T | None`` let ``None`` through
@@ -1027,7 +1028,8 @@ with warnings.catch_warnings():
                 ):
                     self._observe(schema)
                     if (meaning := self._meaning(schema)) is not None:
-                        self._meanings[id(schema)] = meaning._replace(validated=target)
+                        # As Pydantic copies it: a hook may change the definition in place afterwards.
+                        self._meanings[id(schema)] = meaning._replace(validated=self._copied(target))
             # ``False``: Pydantic has emitted these warnings when it generated the field.
             result = super()._apply_single_annotation(schema, metadata, False)
             if result is not schema and result['type'] not in _UNION_SCHEMA_TYPES:
@@ -1056,8 +1058,6 @@ with warnings.catch_warnings():
             def recorded(source: Any) -> pydantic_core_schema.CoreSchema:
                 start = len(traced.obtained)  # this call's, when Pydantic calls the hook more than once
                 schema = wrapped(source)
-                for node in _value_schemas(schema):
-                    self._observe(node)
                 mine = [entry for entry in traced.obtained[start:] if entry.requested == source]
                 declared = None if mine else _Declared(
                     source,
@@ -1114,6 +1114,9 @@ with warnings.catch_warnings():
                             declared=declared,
                         )
                     break
+                # After the derivation is recorded: the definition kept for a reference carries it.
+                for node in _value_schemas(schema):
+                    self._observe(node)
                 return schema
 
             return CallbackGetCoreSchemaHandler(recorded, self)
@@ -1122,18 +1125,15 @@ with warnings.catch_warnings():
             """
             A copy of ``schema``'s value chain (``_value_schemas``) as it is now: what a hook obtained, kept should the hook change it in place.
 
-            Each schema of the chain is copied, the copy of one recorded as a
-            derivation recorded as the same derivation; everything else (items,
+            Each schema of the chain is copied (``_copied``), a reference with
+            the meaning of the one it is a copy of; everything else (items,
             fields, choices, functions) is shared.
             """
-            copied = copy.copy(schema)
-            derivation = self._derivations.get(id(schema))
-            if derivation is not None and derivation.schema is schema:
-                self._derivations[id(copied)] = derivation._replace(schema=copied)
+            copied = self._copied(schema)
             if schema['type'] == 'definition-ref' and copied['type'] == 'definition-ref':
                 self._observe(schema)
-                if (meaning := self._meaning(schema)) is not None and (target := self._definition(schema)) is not None:
-                    self._meanings[id(copied)] = meaning._replace(reference=copied, validated=target)
+                if (meaning := self._meaning(schema)) is not None:
+                    self._meanings[id(copied)] = meaning._replace(reference=copied)
             if copied['type'] in _VALUE_WRAPPER_TYPES and 'schema' in copied and (inner := copied.get('schema')) is not None:
                 copied['schema'] = self._frozen(inner)
             if copied['type'] == 'chain':
@@ -1146,6 +1146,14 @@ with warnings.catch_warnings():
                 copied['strict_schema'] = self._frozen(copied['strict_schema'])
             return copied
 
+        def _copied(self, schema: pydantic_core_schema.CoreSchema) -> pydantic_core_schema.CoreSchema:
+            """A shallow copy of ``schema``, recorded as the same derivation as ``schema`` if that is one."""
+            copied = copy.copy(schema)
+            derivation = self._derivations.get(id(schema))
+            if derivation is not None and derivation.schema is schema:
+                self._derivations[id(copied)] = derivation._replace(schema=copied)
+            return copied
+
         def _meaning(self, reference: pydantic_core_schema.DefinitionReferenceSchema) -> _Meaning | None:
             """The recorded ``_Meaning`` of ``reference``, unless it has been pointed elsewhere in place since."""
             meaning = self._meanings.get(id(reference))
@@ -1154,13 +1162,20 @@ with warnings.catch_warnings():
             return meaning
 
         def _observe(self, schema: pydantic_core_schema.CoreSchema) -> None:
-            """Record the definition a reference stands for where it is first used (``_Meaning.made``), unless recorded already."""
+            """
+            Record the definition a reference stands for where it is first used (``_Meaning.made``), unless recorded already.
+
+            Kept as it is then (``_frozen``): a hook may change a definition it
+            resolved in place. The reference is recorded before the definition
+            is copied, which may refer to itself.
+            """
             if (
                 schema['type'] == 'definition-ref'
                 and self._meaning(schema) is None
                 and (definition := self.defs.get_schema_from_ref(schema['schema_ref'])) is not None
             ):
                 self._meanings[id(schema)] = _Meaning(schema, schema['schema_ref'], definition, None)
+                self._meanings[id(schema)] = _Meaning(schema, schema['schema_ref'], self._frozen(definition), None)
 
         def _definition(
                 self,
@@ -1297,8 +1312,8 @@ with warnings.catch_warnings():
                     return False
                 meaning = self._meaning(schema)
                 if not schemas_only and meaning is not None and meaning.made is not target:
-                    # Replaced since it was first used here: made out of what its definition was made out of here,
-                    # validated with the one that replaced it.
+                    # Made out of what its definition was where it was first used here (replaced, or changed in
+                    # place, since), validated with the one it is validated with.
                     return self._stands_for_union(meaning.made, followed | {ref}) or self._stands_for_union(
                         target, followed | {ref}, schemas_only=True,
                     )
