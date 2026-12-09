@@ -4629,5 +4629,93 @@ def test_final12_b1_root_model_resolve_ref_not_false_positive_in_traced_handler(
     assert _SMRootRec.model_validate({'x': True}).x == _RecUnionRoot(True)
 
 
+def test_final12_r2_model_dataclass_wrapper_non_leak_guards() -> None:
+    """Final12 R2: excluding model/dataclass from _VALUE_WRAPPER_TYPES does not leak union-wrapping hooks, deferred RootModel, or custom-schema dataclasses."""
+    class _WrapRoot(RootModel[bool | int]):
+        def __len__(self) -> int:
+            return 1
+
+    class _HookWrapInModel:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.model_schema(_WrapRoot, handler(source), root_model=True)
+
+    with pytest.raises(TypeError, match=r'_BadHookModel\.x attaches the constraint'):
+        class _BadHookModel(SQLModelBase):
+            x: Annotated[bool | int, _HookWrapInModel(), Field(max_length=5)]
+
+    @dataclasses.dataclass
+    class _WrapDC:
+        v: Any
+
+        def __len__(self) -> int:
+            return 1
+
+    class _HookWrapInDC:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            args_schema = core_schema.dataclass_args_schema(
+                '_WrapDC', [core_schema.dataclass_field('v', handler(source))],
+            )
+            return core_schema.dataclass_schema(_WrapDC, args_schema, ['v'])
+
+    with pytest.raises(TypeError, match=r'_BadHookDC\.x attaches the constraint'):
+        class _BadHookDC(SQLModelBase):
+            x: Annotated[bool | int, _HookWrapInDC(), Field(max_length=5)]
+
+    # Single RootModel[bool | int] with outer constraint is allowed (matches BaseModel)
+    class _GoodRootConstrained(SQLModelBase):
+        x: Annotated[_WrapRoot, Field(max_length=5)]
+
+    assert _GoodRootConstrained.model_validate({'x': True}).x == _WrapRoot(True)
+
+    # Deferred RootModel with bad internal union constraint is rejected when used as a field
+    class _DeferredBadRoot(RootModel[Annotated[bool | int, Field(ge=10)]]):
+        model_config = {'defer_build': True}
+
+    with pytest.raises(TypeError, match=r'_BadDeferredRootField\.x attaches the constraint'):
+        class _BadDeferredRootField(SQLModelBase):
+            x: _DeferredBadRoot
+
+    # Dataclass with custom __get_pydantic_core_schema__ returning a union is rejected when constrained
+    @dataclasses.dataclass
+    class _UnionDC:
+        v: int
+
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = (source, handler)
+            return core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()])
+
+    with pytest.raises(TypeError, match=r'_BadUnionDC\.x attaches the constraint'):
+        class _BadUnionDC(SQLModelBase):
+            x: Annotated[_UnionDC, Field(ge=10)]
+
+    # Hook wrapping int | None into nullable(model_schema(RootModel[int | None], inner)) is allowed (matches BaseModel)
+    class _OptRoot(RootModel[int | None]):
+        def __len__(self) -> int:
+            return 0 if self.root is None else self.root
+
+    class _HookNullableModel:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.model_schema(_OptRoot, handler(source), root_model=True),
+            )
+
+    class _GoodNullableModelHook(SQLModelBase):
+        x: Annotated[int | None, _HookNullableModel(), Field(max_length=5)]
+
+    assert _GoodNullableModelHook.model_validate({'x': None}).x is None
+    assert _GoodNullableModelHook.model_validate({'x': 3}).x == _OptRoot(3)
+    with pytest.raises(ValidationError):
+        _ = _GoodNullableModelHook.model_validate({'x': 10})
+
+
 
 
