@@ -41,6 +41,9 @@ dependencies = [
     # ``sqlmodel_ext.unset`` imports ``typing_extensions.Sentinel`` directly (to register
     # its deepcopy reducer); pydantic 2.12 already requires this floor transitively.
     "typing-extensions>=4.14.1",
+    # ``sqlmodel_ext.base`` recognizes type aliases with ``typing_objects.is_typealiastype``,
+    # as Pydantic does; pydantic 2.12 already requires this floor transitively.
+    "typing-inspection>=0.4.2",
 ]
 
 [project.optional-dependencies]

@@ -13,6 +13,7 @@ Provides a smart metaclass that handles:
 - Python 3.14 (PEP 649) compatibility
 """
 import ast
+import contextlib
 import copy
 import dataclasses
 import logging
@@ -38,9 +39,13 @@ from pydantic._internal._known_annotated_metadata import (  # Internal API: Pyda
     collect_known_metadata,
     expand_grouped_metadata,
 )
+from pydantic._internal._mock_val_ser import set_model_mocks  # Internal API: marks a model not built, as Pydantic does on a forced rebuild; set_model_mocks(cls) works 2.12 - 2.14
 from pydantic._internal._model_construction import unpack_lenient_weakvaluedict  # Internal API: reads __pydantic_parent_namespace__ as Pydantic does; same signature 2.12 - 2.14
 from pydantic._internal._namespace_utils import MappingNamespace, NsResolver  # Internal API: the namespaces Pydantic resolves a model's annotations in; same signatures 2.12 - 2.14
-from pydantic._internal._typing_extra import parent_frame_namespace  # Internal API: the caller namespace model_rebuild() uses; same signature 2.12 - 2.14
+from pydantic._internal._typing_extra import (  # Internal API: Pydantic's evaluation of forward references and the caller namespace model_rebuild() uses; eval_type(value, globalns, localns) and parent_frame_namespace same 2.12 - 2.14
+    eval_type,
+    parent_frame_namespace,
+)
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema as pydantic_core_schema
@@ -59,6 +64,8 @@ from sqlmodel.main import (
     FieldInfoMetadata,  # Internal API: pydantic-rebuild-safe sa_type carrier
     get_column_from_field,  # Internal API: stable since sqlmodel 0.0.22
 )
+import typing_extensions
+from typing_inspection.typing_objects import is_typealiastype
 
 # sqlmodel 0.0.32+ FieldInfoMetadata is a @dataclass whose auto-generated
 # __eq__ causes __hash__ = None.  Annotated[T, FieldInfoMetadata(...)] then
@@ -477,16 +484,39 @@ _rebuild_namespace: ContextVar[tuple[type[BaseModel], MappingNamespace] | None] 
 The model ``SQLModelBase.model_rebuild()`` is completing, with the namespace it completes it in.
 
 Pydantic resolves the rebuild's annotations in that namespace but does not keep
-it: neither the class nor ``__pydantic_on_complete__`` receives it, and
-``_stays_nullable`` needs it to build part of a field's schema again.
+it: neither the class nor ``__pydantic_on_complete__`` receives it, and the
+union check resolves the same names (``_evaluated``, ``_stays_nullable``).
 """
 
 
 class _Field(NamedTuple):
-    """A model field, as the context Pydantic builds the field's schema in."""
+    """
+    A model field, as the context Pydantic builds the field's schema in.
+
+    ``ns_resolver`` is the namespace Pydantic completes the model in, built
+    the way Pydantic builds it (``SQLModelBase.__pydantic_on_complete__``),
+    with the model pushed for the whole check and, while a PEP 695 alias's
+    value is looked at, the alias as well -- the state Pydantic's own resolver
+    is in at the same point of the field's schema.
+    """
 
     model: type[BaseModel]
     name: str
+    ns_resolver: NsResolver
+
+
+def _evaluated(annotation: Any, field: _Field) -> Any:
+    """
+    ``annotation``, evaluated if it is a forward reference (a string or ``ForwardRef``), as Pydantic evaluates it here.
+
+    A field's own annotation is already evaluated when Pydantic collects the
+    fields; a type variable's bound, constraints and default, and the members
+    of a union written inside them, are evaluated only when Pydantic generates
+    their schema, in the namespace of that point (``field.ns_resolver``).
+    """
+    if isinstance(annotation, str | typing.ForwardRef):
+        return eval_type(annotation, *field.ns_resolver.types_namespace)
+    return annotation
 
 
 def _stays_nullable(union: Any, metadata: Sequence[Any], field: _Field) -> bool:
@@ -498,39 +528,37 @@ def _stays_nullable(union: Any, metadata: Sequence[Any], field: _Field) -> bool:
     depends on the hook (a validator or a custom type wrapping it in a function
     schema does not; ``PlainSerializer``, ``Tag``, ``SerializeAsAny`` do), so it
     is measured by building the schema rather than guessed from the item's type.
-    ``FieldInfo`` items are left out: their constraints are already expanded
-    into ``metadata``, and their other attributes, which do not change the
-    schema type, would make Pydantic warn outside a model field.
+    ``FieldInfo`` items without a schema hook of their own are left out: their
+    constraints are already expanded into ``metadata``, and their other
+    attributes, which do not change the schema type, would make Pydantic warn
+    outside a model field. A ``FieldInfo`` subclass with a hook is kept: its
+    hook is applied like any other.
 
     The schema is generated the way Pydantic generates the field's
     (``complete_model_class``, ``GenerateSchema._model_schema`` and
     ``_common_field_schema``): with the model's config and type-parameter
-    substitutions, with the model on the namespace and model-type stacks and
-    the field's name set, and in the namespace Pydantic completed the model in
-    -- the model's parent namespace, and during ``model_rebuild()`` the
-    rebuild's namespace under it (``_rebuild_namespace``). Built any other way,
-    a valid field may fail to build: a self-referencing or mutually recursive
-    model needs the model's own name, a nested model resolves its annotations
-    in its own module, a forward reference may only resolve through the
+    substitutions, with the model on the model-type stack and the field's name
+    set, and with ``field.ns_resolver``. Built any other way, a valid field may
+    fail to build: a self-referencing or mutually recursive model needs the
+    model's own name, a nested model resolves its annotations in its own
+    module, a forward reference may only resolve through the
     ``model_rebuild()`` call, a hook may read ``handler.field_name``, a type may
     need ``arbitrary_types_allowed`` or ``regex_engine``. Only the core schema
     is generated, before Pydantic's cleaning, which is the schema its decision
     is made on; no validator or serializer is built and no plugin is called.
     """
-    model, name = field
-    rebuild = _rebuild_namespace.get()
-    rebuild_ns = rebuild[1] if rebuild is not None and rebuild[0] is model else {}
-    parent_ns = unpack_lenient_weakvaluedict(model.__pydantic_parent_namespace__) or {}
-    ns_resolver = NsResolver(parent_namespace={**rebuild_ns, **parent_ns})
     generator = GenerateSchema(
-        ConfigWrapper(model.model_config, check=False),
-        ns_resolver,
-        get_model_typevars_map(model),
+        ConfigWrapper(field.model.model_config, check=False),
+        field.ns_resolver,
+        get_model_typevars_map(field.model),
     )
-    items = [item for item in metadata if not isinstance(item, FieldInfo)]
+    items = [
+        item for item in metadata
+        if not isinstance(item, FieldInfo) or hasattr(item, '__get_pydantic_core_schema__')
+    ]
     # Built at runtime, not a static type form; a lone ``Annotated[union]`` would be a TypeError.
     annotated: Any = typing.Annotated[tuple([union, *items])] if items else union
-    with generator.model_type_stack.push(model), ns_resolver.push(model), generator.field_name_stack.push(name):
+    with generator.model_type_stack.push(field.model), generator.field_name_stack.push(field.name):
         schema = generator.generate_schema(annotated)
     return schema['type'] == 'nullable'
 
@@ -541,59 +569,84 @@ def _known_constraints(metadata: Sequence[Any]) -> list[str]:
     return sorted(name for name in known if name not in _UNION_CONSTRAINTS)
 
 
-def _expand_alias(annotation: Any, alias: typing.TypeAliasType) -> Any:
+def _alias_of(annotation: Any) -> typing_extensions.TypeAliasType | None:
     """
-    The value of a PEP 695 alias annotation, with the arguments of ``Alias[...]`` substituted as Pydantic does.
+    The type alias ``annotation`` names -- ``Alias`` itself or ``Alias[...]`` -- if it names one.
 
-    A parameter left out (PEP 696 default) stays a type variable; with a
-    ``ParamSpec`` / ``TypeVarTuple`` parameter the value is returned as written.
+    Recognized as Pydantic recognizes it (``typing_objects.is_typealiastype``):
+    a ``type`` statement and ``typing_extensions.TypeAliasType(...)`` alike, two
+    distinct classes at runtime.
+    """
+    alias = annotation if is_typealiastype(annotation) else get_origin(annotation)
+    return alias if is_typealiastype(alias) else None
+
+
+def _expand_alias(annotation: Any, alias: typing_extensions.TypeAliasType, field: _Field) -> Any:
+    """
+    The value of a PEP 695 alias annotation, evaluated and with the arguments of ``Alias[...]`` substituted as Pydantic does.
+
+    Pydantic evaluates the value with the alias pushed on its namespace
+    resolver (a string value, or strings inside it, resolve in the alias's
+    module), then substitutes the arguments; the caller pushes the alias on
+    ``field.ns_resolver`` the same way. A parameter left out (PEP 696 default)
+    stays a type variable; with a ``ParamSpec`` / ``TypeVarTuple`` parameter
+    the value is returned without substitution.
 
     :param annotation: ``alias`` itself, or ``alias[...]``
     :param alias: the ``TypeAliasType``
+    :param field: the field being checked, with ``alias`` pushed on its resolver
     """
-    value = alias.__value__
-    if alias is not annotation and all(isinstance(param, typing.TypeVar) for param in alias.__type_params__):
+    value = eval_type(alias.__value__, *field.ns_resolver.types_namespace)
+    # Declared with ``typing_extensions``' type-parameter classes; at runtime the parameters of both
+    # kinds of alias are ``typing.TypeVar`` & co. (measured, 3.12 and 3.14), what the checks below test.
+    params: tuple[Any, ...] = alias.__type_params__
+    if alias is not annotation and all(isinstance(param, typing.TypeVar) for param in params):
         value = replace_types(value, {
-            param: arg for param, arg in zip(alias.__type_params__, get_args(annotation))
+            param: arg for param, arg in zip(params, get_args(annotation))
             if isinstance(param, typing.TypeVar)
         })
     return value
 
 
-def _type_var_target(type_var: typing.TypeVar) -> Any:
+def _type_var_target(type_var: typing.TypeVar, field: _Field) -> Any:
     """
-    The type Pydantic validates an unsubstituted type variable as, in Pydantic's order.
+    The type Pydantic validates an unsubstituted type variable as, in Pydantic's order, with forward references evaluated.
 
     Its PEP 696 default (Python 3.13+), else the union of its constraints, else
     its bound; ``None`` when it has none of them (validated as anything).
     """
     if sys.version_info >= (3, 13) and type_var.has_default():
         # Statically unreachable at the checker's pythonVersion 3.12 (lowest supported); runs on 3.13+.
-        return type_var.__default__  # pyright: ignore[reportUnreachable]
+        return _evaluated(type_var.__default__, field)  # pyright: ignore[reportUnreachable]
     if type_var.__constraints__:
-        # ``typing.Union`` rather than ``|``: constraints may be strings (forward references).
-        return TYPING_UNION[type_var.__constraints__]
-    return type_var.__bound__
+        # ``typing.Union`` rather than ``|``: evaluated constraints may still be ``None``.
+        return TYPING_UNION[tuple(_evaluated(constraint, field) for constraint in type_var.__constraints__)]
+    return _evaluated(type_var.__bound__, field)
 
 
-def _resolve(annotation: Any) -> Any:
-    """``annotation`` without the wrappers Pydantic looks through: ``Annotated``, PEP 695 aliases, type variables, ``NewType``."""
+def _resolve(annotation: Any, field: _Field) -> Any:
+    """
+    ``annotation`` without the wrappers Pydantic looks through, forward references evaluated.
+
+    The wrappers are ``Annotated``, PEP 695 aliases, type variables and
+    ``NewType``; an alias is pushed on ``field.ns_resolver`` while what it
+    stands for is looked at, as Pydantic does.
+    """
     seen: list[Any] = []  # compared by equality; ``type A = A`` would otherwise loop forever
-    while annotation not in seen:
-        seen.append(annotation)
-        origin = get_origin(annotation)
-        if origin is typing.Annotated:
-            annotation = get_args(annotation)[0]
-        elif isinstance(annotation, typing.TypeAliasType):
-            annotation = _expand_alias(annotation, annotation)
-        elif isinstance(origin, typing.TypeAliasType):
-            annotation = _expand_alias(annotation, origin)
-        elif isinstance(annotation, typing.TypeVar) and (target := _type_var_target(annotation)) is not None:
-            annotation = target
-        elif isinstance(annotation, typing.NewType):
-            annotation = annotation.__supertype__
-        else:
-            break
+    with contextlib.ExitStack() as pushed:
+        while (annotation := _evaluated(annotation, field)) not in seen:
+            seen.append(annotation)
+            if get_origin(annotation) is typing.Annotated:
+                annotation = get_args(annotation)[0]
+            elif (alias := _alias_of(annotation)) is not None:
+                pushed.enter_context(field.ns_resolver.push(alias))
+                annotation = _expand_alias(annotation, alias, field)
+            elif isinstance(annotation, typing.TypeVar) and (target := _type_var_target(annotation, field)) is not None:
+                annotation = target
+            elif isinstance(annotation, typing.NewType):
+                annotation = annotation.__supertype__
+            else:
+                break
     return annotation
 
 
@@ -658,17 +711,30 @@ def _union_level_constraints(
     all of these wrappers (a union containing ``Unset`` is rejected however it
     is spelled); ``None`` only bare -- Pydantic moves constraints onto ``T`` for
     a bare ``None`` member only, ``int | Annotated[None, ...]`` is an ordinary
-    union to it.
+    union to it. Forward references Pydantic evaluates only when it generates
+    their schema -- in a type variable's bound, constraints or default, in an
+    alias's value, among a union's members written there -- are evaluated the
+    same way, in the same namespace (``_evaluated``, ``_Field.ns_resolver``):
+    ``TypeVar('T', bound='bool | int')`` is the union ``bool | int``, and
+    ``TypeVar('T', 'int', 'None')`` is ``int | None``.
 
     :param annotation: a field's ``FieldInfo.annotation``, or any part of an annotation
-    :param field: the field the annotation belongs to (its schema context, for ``_stays_nullable``)
+    :param field: the field the annotation belongs to (its schema context: namespace, config, name)
     :param metadata: the metadata Pydantic applies to ``annotation`` (a field's ``FieldInfo.metadata``)
     :param expanding: the alias annotations (``Json``, ``Tree[int]``) being expanded on the current path
     :returns: ``(union, constraint names)`` for each offending place, outermost first
     """
+    annotation = _evaluated(annotation, field)
     origin = get_origin(annotation)
-    alias = annotation if isinstance(annotation, typing.TypeAliasType) else origin
-    if isinstance(alias, typing.TypeAliasType):
+    if (origin is types.UnionType or origin is TYPING_UNION) and any(
+            isinstance(arg, str | typing.ForwardRef) for arg in get_args(annotation)
+    ):
+        # Pydantic evaluates a union's members before looking at them
+        # (``_union_schema``); evaluated, they may make ``T | None`` or one type.
+        evaluated = TYPING_UNION[tuple(_evaluated(arg, field) for arg in get_args(annotation))]
+        return _union_level_constraints(evaluated, field, metadata, expanding)
+    alias = _alias_of(annotation)
+    if alias is not None:
         # Compared by equality, so ``Tree[int]`` met again inside ``Tree[int]``
         # stops while ``Wrap[Wrap[int]]`` expands both levels. An alias whose
         # arguments grow on every level (``type G[T] = G[list[T]] | T``) never
@@ -676,16 +742,17 @@ def _union_level_constraints(
         # 2.12 and 2.14) before this check runs.
         if annotation in expanding:
             return []
-        value = _expand_alias(annotation, alias)
         found: list[tuple[Any, list[str]]] = []
-        names = _known_constraints(metadata)
-        value_origin = get_origin(_resolve(value))
-        if names and (value_origin is types.UnionType or value_origin is TYPING_UNION):
-            found.append((annotation, names))
-        found.extend(_union_level_constraints(value, field, (), (*expanding, annotation)))
+        with field.ns_resolver.push(alias):
+            value = _expand_alias(annotation, alias, field)
+            names = _known_constraints(metadata)
+            value_origin = get_origin(_resolve(value, field))
+            if names and (value_origin is types.UnionType or value_origin is TYPING_UNION):
+                found.append((annotation, names))
+            found.extend(_union_level_constraints(value, field, (), (*expanding, annotation)))
         return found
     if isinstance(annotation, typing.TypeVar):
-        target = _type_var_target(annotation)
+        target = _type_var_target(annotation, field)
         return [] if target is None else _union_level_constraints(target, field, metadata, expanding)
     if isinstance(annotation, typing.NewType):
         # Pydantic validates a ``NewType`` inline as its supertype.
@@ -696,7 +763,7 @@ def _union_level_constraints(
     args = get_args(annotation)
     found = []
     if origin is types.UnionType or origin is TYPING_UNION:
-        unset_flags = [_resolve(arg) is Unset for arg in args]
+        unset_flags = [_resolve(arg, field) is Unset for arg in args]
         members = [arg for arg, is_unset in zip(args, unset_flags) if arg is not type(None) and not is_unset]
         if len(members) == 1 and not any(unset_flags):
             # ``T | None``: the constraints in front of the first item that
@@ -2328,23 +2395,51 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
         annotations. ``__pydantic_init_subclass__`` runs at class creation even
         when references are still unresolved, and would miss those fields.
 
+        Pydantic has already marked the model complete and installed its
+        validator when it calls this hook. On a rejection the model is set back
+        to not built (``__pydantic_complete__`` false, mock validator and
+        serializer, as Pydantic does before a forced rebuild), so every later
+        use or ``model_rebuild()`` runs the check again and fails the same way;
+        otherwise a model rejected at ``model_rebuild()`` or at first use
+        (``defer_build=True``) would work from the second attempt on.
+
+        The namespace is the one Pydantic completes the model in: the model's
+        parent namespace and, during ``model_rebuild()``, the rebuild's
+        namespace under it (``_rebuild_namespace``), with the model pushed.
+
         :raises TypeError: if a field attaches a constraint to a union
         """
         super().__pydantic_on_complete__()
-        for name, field_info in cls.model_fields.items():
-            offending = _union_level_constraints(field_info.annotation, _Field(cls, name), field_info.metadata)
-            if offending:
-                union, constraints = offending[0]
-                raise TypeError(
-                    f"{cls.__name__}.{name} attaches the constraint(s) {', '.join(constraints)} to the "
-                    + f"union {union!r}. Pydantic cannot tell which member is meant: it checks the "
-                    + "validated value generically, and the JSON schema does not carry the constraint "
-                    + "in a standard form. Attach each constraint to the member it constrains, e.g. "
-                    + "`Unset | Annotated[int, Field(ge=1)]` or `bool | Annotated[int, Field(ge=1)]`. "
-                    + "`T | None` may carry it outside, but not from outside a type alias of the union "
-                    + "and not behind a validator. If a validator turns the union into one type, "
-                    + "declare that type instead of the union."
-                )
+        rebuild = _rebuild_namespace.get()
+        rebuild_ns = rebuild[1] if rebuild is not None and rebuild[0] is cls else {}
+        parent_ns = unpack_lenient_weakvaluedict(cls.__pydantic_parent_namespace__) or {}
+        ns_resolver = NsResolver(parent_namespace={**rebuild_ns, **parent_ns})
+        with ns_resolver.push(cls):
+            offending = next(
+                (
+                    (name, found[0]) for name, field_info in cls.model_fields.items()
+                    if (found := _union_level_constraints(
+                        field_info.annotation, _Field(cls, name, ns_resolver), field_info.metadata,
+                    ))
+                ),
+                None,
+            )
+        if offending is not None:
+            # Pydantic's own flag, annotated ``ClassVar[bool]`` on ``BaseModel``; the rule does not look up
+            # an attribute declared in a base class when it is assigned through ``cls``.
+            cls.__pydantic_complete__ = False  # pyright: ignore[reportUnannotatedClassAttribute]
+            set_model_mocks(cls)
+            name, (union, constraints) = offending
+            raise TypeError(
+                f"{cls.__name__}.{name} attaches the constraint(s) {', '.join(constraints)} to the "
+                + f"union {union!r}. Pydantic cannot tell which member is meant: it checks the "
+                + "validated value generically, and the JSON schema does not carry the constraint "
+                + "in a standard form. Attach each constraint to the member it constrains, e.g. "
+                + "`Unset | Annotated[int, Field(ge=1)]` or `bool | Annotated[int, Field(ge=1)]`. "
+                + "`T | None` may carry it outside, but not from outside a type alias of the union "
+                + "and not behind a validator. If a validator turns the union into one type, "
+                + "declare that type instead of the union."
+            )
 
     @classmethod
     @typing.override
@@ -2361,8 +2456,8 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
 
         Pydantic resolves the rebuild's annotations in ``_types_namespace``, or
         else in the caller's namespace, without passing it on; the union check
-        in ``__pydantic_on_complete__`` builds part of a field's schema again
-        and needs the same names (``_stays_nullable``). The namespace is
+        in ``__pydantic_on_complete__`` evaluates forward references and builds
+        part of a field's schema again, and needs the same names. The namespace is
         computed here as Pydantic computes it (same ``parent_frame_namespace``
         call at the same frame depth), handed to Pydantic explicitly and
         published in ``_rebuild_namespace`` for the duration of the call, so
