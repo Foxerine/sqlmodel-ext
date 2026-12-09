@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from contextvars import ContextVar
 from typing import Any, NamedTuple, Self, get_args, get_origin
 
-from pydantic import AliasChoices, BaseModel, model_validator
+from pydantic import AliasChoices, BaseModel, PydanticSchemaGenerationError, PydanticUndefinedAnnotation, model_validator
 from pydantic import Field as PydanticField
 from pydantic._internal._config import ConfigWrapper  # Internal API: a model's config as Pydantic's schema generation reads it; same signature 2.12 - 2.14
 from pydantic._internal._generate_schema import GenerateSchema  # Internal API: builds a field's schema as Pydantic does; same signature 2.12 - 2.14
@@ -556,6 +556,16 @@ def _stays_nullable(union: Any, metadata: Sequence[Any], field: _Field) -> bool:
     need ``arbitrary_types_allowed`` or ``regex_engine``. Only the core schema
     is generated, before Pydantic's cleaning, which is the schema its decision
     is made on; no validator or serializer is built and no plugin is called.
+
+    When the schema up to ``metadata``'s last item cannot be generated
+    (``PydanticSchemaGenerationError``, ``PydanticUndefinedAnnotation``), the
+    answer is ``True``: that item is not where constraints stop being moved
+    onto ``T``. Pydantic completed the model, so it does not generate that
+    schema as it is either: a later item produces the field's schema without
+    it (``PlainValidator`` does so on that error), or the position has no
+    schema at all (``Callable[..., X]``, the arguments of an opaque type). The
+    constraints behind the item are then never applied there; a later item
+    that does produce the schema is measured on its own.
     """
     generator = GenerateSchema(
         ConfigWrapper(field.model.model_config, check=False),
@@ -569,7 +579,10 @@ def _stays_nullable(union: Any, metadata: Sequence[Any], field: _Field) -> bool:
     # Built at runtime, not a static type form; a lone ``Annotated[union]`` would be a TypeError.
     annotated: Any = typing.Annotated[tuple([union, *items])] if items else union
     with generator.model_type_stack.push(field.model), generator.field_name_stack.push(field.name):
-        schema = generator.generate_schema(annotated)
+        try:
+            schema = generator.generate_schema(annotated)
+        except (PydanticSchemaGenerationError, PydanticUndefinedAnnotation):
+            return True
     return schema['type'] == 'nullable'
 
 
@@ -758,21 +771,23 @@ def _union_level_constraints(
             return _union_level_constraints(evaluated, field, metadata, expanding)
     alias = _alias_of(annotation)
     if alias is not None:
-        # Compared by equality, so ``Tree[int]`` met again inside ``Tree[int]``
-        # stops while ``Wrap[Wrap[int]]`` expands both levels. An alias whose
-        # arguments grow on every level (``type G[T] = G[list[T]] | T``) never
-        # repeats, but Pydantic fails on it with ``RecursionError`` (measured,
-        # 2.12 and 2.14) before this check runs.
-        if annotation in expanding:
-            return []
         found: list[tuple[Any, list[str]]] = []
         with field.ns_resolver.push(alias):
             value = _expand_alias(annotation, alias, field)
             names = _known_constraints(metadata)
             value_origin = get_origin(_resolve(value, field))
+            # Checked on every occurrence, the back edge of a recursive alias
+            # (``type Rec = int | list[Annotated[Rec, Field(ge=1)]]``) included.
             if names and (value_origin is types.UnionType or value_origin is TYPING_UNION):
                 found.append((annotation, names))
-            found.extend(_union_level_constraints(value, field, (), (*expanding, annotation)))
+            # The value itself is walked once per path. Compared by equality, so
+            # ``Tree[int]`` met again inside ``Tree[int]`` stops while
+            # ``Wrap[Wrap[int]]`` expands both levels. An alias whose arguments
+            # grow on every level (``type G[T] = G[list[T]] | T``) never repeats,
+            # but Pydantic fails on it with ``RecursionError`` (measured, 2.12 and
+            # 2.14) before this check runs.
+            if annotation not in expanding:
+                found.extend(_union_level_constraints(value, field, (), (*expanding, annotation)))
         return found
     if isinstance(annotation, typing_extensions.TypeVar):
         target = _type_var_target(annotation, field)
@@ -2419,11 +2434,12 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
         when references are still unresolved, and would miss those fields.
 
         Pydantic has already marked the model complete and installed its
-        validator when it calls this hook. On a rejection the model is set back
-        to not built (``__pydantic_complete__`` false, mock validator and
-        serializer, as Pydantic does before a forced rebuild), so every later
-        use or ``model_rebuild()`` runs the check again and fails the same way;
-        otherwise a model rejected at ``model_rebuild()`` or at first use
+        validator when it calls this hook. When the check fails -- a rejection,
+        or any other exception it raises -- the model is set back to not built
+        (``__pydantic_complete__`` false, mock validator and serializer, as
+        Pydantic does before a forced rebuild), so every later use or
+        ``model_rebuild()`` runs the check again and fails the same way;
+        otherwise a model failed at ``model_rebuild()`` or at first use
         (``defer_build=True``) would work from the second attempt on.
 
         The namespace is the one Pydantic completes the model in: the model's
@@ -2437,32 +2453,35 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
         rebuild_ns = rebuild[1] if rebuild is not None and rebuild[0] is cls else {}
         parent_ns = unpack_lenient_weakvaluedict(cls.__pydantic_parent_namespace__) or {}
         ns_resolver = NsResolver(parent_namespace={**rebuild_ns, **parent_ns})
-        with ns_resolver.push(cls):
-            offending = next(
-                (
-                    (name, found[0]) for name, field_info in cls.model_fields.items()
-                    if (found := _union_level_constraints(
-                        field_info.annotation, _Field(cls, name, ns_resolver), field_info.metadata,
-                    ))
-                ),
-                None,
-            )
-        if offending is not None:
+        try:
+            with ns_resolver.push(cls):
+                offending = next(
+                    (
+                        (name, found[0]) for name, field_info in cls.model_fields.items()
+                        if (found := _union_level_constraints(
+                            field_info.annotation, _Field(cls, name, ns_resolver), field_info.metadata,
+                        ))
+                    ),
+                    None,
+                )
+            if offending is not None:
+                name, (union, constraints) = offending
+                raise TypeError(
+                    f"{cls.__name__}.{name} attaches the constraint(s) {', '.join(constraints)} to the "
+                    + f"union {union!r}. Pydantic cannot tell which member is meant: it checks the "
+                    + "validated value generically, and the JSON schema does not carry the constraint "
+                    + "in a standard form. Attach each constraint to the member it constrains, e.g. "
+                    + "`Unset | Annotated[int, Field(ge=1)]` or `bool | Annotated[int, Field(ge=1)]`. "
+                    + "`T | None` may carry it outside, but not from outside a type alias of the union "
+                    + "and not behind a validator. If a validator turns the union into one type, "
+                    + "declare that type instead of the union."
+                )
+        except Exception:
             # Pydantic's own flag, annotated ``ClassVar[bool]`` on ``BaseModel``; the rule does not look up
             # an attribute declared in a base class when it is assigned through ``cls``.
             cls.__pydantic_complete__ = False  # pyright: ignore[reportUnannotatedClassAttribute]
             set_model_mocks(cls)
-            name, (union, constraints) = offending
-            raise TypeError(
-                f"{cls.__name__}.{name} attaches the constraint(s) {', '.join(constraints)} to the "
-                + f"union {union!r}. Pydantic cannot tell which member is meant: it checks the "
-                + "validated value generically, and the JSON schema does not carry the constraint "
-                + "in a standard form. Attach each constraint to the member it constrains, e.g. "
-                + "`Unset | Annotated[int, Field(ge=1)]` or `bool | Annotated[int, Field(ge=1)]`. "
-                + "`T | None` may carry it outside, but not from outside a type alias of the union "
-                + "and not behind a validator. If a validator turns the union into one type, "
-                + "declare that type instead of the union."
-            )
+            raise
 
     @classmethod
     @typing.override
