@@ -10,7 +10,7 @@ import types
 import typing
 from collections.abc import Iterator
 from decimal import Decimal
-from typing import Annotated, Any, Literal, TypeVar, Union
+from typing import Annotated, Any, Literal, Self, TypeVar, Union
 
 import annotated_types as at
 import pytest
@@ -19,6 +19,7 @@ from pydantic import (
     AllowInfNan,
     BeforeValidator,
     Discriminator,
+    GetCoreSchemaHandler,
     PlainSerializer,
     PlainValidator,
     SerializeAsAny,
@@ -32,8 +33,10 @@ from pydantic import (
 )
 from pydantic import Field as PydanticField
 from pydantic.json_schema import SkipJsonSchema
+from pydantic_core import core_schema
 from sqlalchemy import JSON, BigInteger, Column
 from sqlmodel import Field, SQLModel
+from sqlmodel.main import FieldInfo as SQLModelFieldInfo
 
 from sqlmodel_ext import (
     AutoPolymorphicIdentityMixin,
@@ -1096,3 +1099,181 @@ def test_pair4_b2_model_rebuild_namespace_available_to_stays_nullable() -> None:
     _Pair4RebuildA2.model_rebuild()
     assert _Pair4RebuildB2(a=None).a is None
     assert _Pair4RebuildB2(a=[_Pair4RebuildA2(c=_Pair4LocalC2())]).a is not None
+
+
+def test_stays_nullable_cross_module_same_name_and_self() -> None:
+    """c412787: nested model resolves in its own module (no cross-module shadowing) and Self uses model_type_stack."""
+    mod_a_name = '_uc_pair4_cross_mod_a'
+    mod_b_name = '_uc_pair4_cross_mod_b'
+    mod_a = types.ModuleType(mod_a_name)
+    mod_b = types.ModuleType(mod_b_name)
+    sys.modules[mod_a_name] = mod_a
+    sys.modules[mod_b_name] = mod_b
+    try:
+        exec(
+            'from sqlmodel_ext import SQLModelBase\n'
+            'class Payload(SQLModelBase):\n'
+            '    v: int = 1\n'
+            'class Nested(SQLModelBase):\n'
+            '    p: "Payload | None" = None\n',
+            mod_a.__dict__,
+        )
+        exec(
+            'from typing import Annotated\n'
+            'from pydantic import PlainSerializer\n'
+            'from sqlmodel import Field\n'
+            'from sqlmodel_ext import SQLModelBase\n'
+            f'from {mod_a_name} import Nested\n'
+            'class Payload:\n'
+            '    pass\n'
+            'class Outer(SQLModelBase):\n'
+            '    xs: Annotated[list[Nested] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None\n',
+            mod_b.__dict__,
+        )
+        outer = mod_b.__dict__['Outer'](xs=[mod_a.__dict__['Nested'](p=mod_a.__dict__['Payload'](v=7))])
+        assert outer.xs is not None
+        assert outer.xs[0].p is not None
+        assert outer.xs[0].p.v == 7
+    finally:
+        sys.modules.pop(mod_a_name, None)
+        sys.modules.pop(mod_b_name, None)
+
+    class _SelfTree(SQLModelBase):
+        children: Annotated[list[Self] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None
+
+    assert _SelfTree(children=None).children is None
+    assert _SelfTree(children=[_SelfTree(children=None)]).children is not None
+
+    with pytest.raises(TypeError):
+        class _BadSelfTree(SQLModelBase):
+            children: Annotated[list[Self] | None, BeforeValidator(lambda v: v), Field(max_length=3)] = None
+
+
+def test_stays_nullable_preserves_field_name_and_empty_items_guard() -> None:
+    """c412787: _stays_nullable pushes field_name onto GenerateSchema and handles FieldInfo subclasses with schema hooks."""
+    seen: list[str | None] = []
+
+    class _NeedsFieldName:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if handler.field_name is None:
+                raise RuntimeError('requires a model field')
+            seen.append(handler.field_name)
+            return handler(source)
+
+    class _GoodFieldName(SQLModelBase):
+        alpha: Annotated[int | None, _NeedsFieldName(), Field(ge=1)] = None
+        beta: list[Annotated[int | None, _NeedsFieldName(), Field(ge=1)]] = []
+
+    assert _GoodFieldName(alpha=None, beta=[None, 2]).beta == [None, 2]
+    assert seen == ['alpha', 'beta', 'alpha', 'beta']
+
+    class _WrapsOnlyOnField:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            s = handler(source)
+            if handler.field_name is not None:
+                return core_schema.no_info_after_validator_function(lambda v: v, s)
+            return s
+
+    with pytest.raises(TypeError):
+        class _BadWrapsOnlyOnField(SQLModelBase):
+            x: Annotated[int | None, _WrapsOnlyOnField(), Field(ge=1)] = None
+
+    class _HookFieldInfo(SQLModelFieldInfo):
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            return handler(source)
+
+    class _GoodHookFieldInfo(SQLModelBase):
+        xs: list[Annotated[int | None, _HookFieldInfo(), Field(ge=1)]] = []
+
+    assert _GoodHookFieldInfo(xs=[None, 2]).xs == [None, 2]
+
+
+def test_model_rebuild_paths_return_values_and_contextvar_isolation() -> None:
+    """c412787: model_rebuild covers local TypeVar bound, caller locals, subclass override, return values, and ContextVar isolation."""
+    # 1. Return values match Pydantic (None / True / False / force=True)
+    class _AlreadyComplete(SQLModelBase):
+        x: int = 1
+
+    assert _AlreadyComplete.model_rebuild() is None
+    assert _AlreadyComplete.model_rebuild(force=True) is True
+
+    class _StillIncomplete(SQLModelBase):
+        x: '_NeverDefinedAnywhere | None' = None  # pyright: ignore[reportUndefinedVariable]
+
+    assert _StillIncomplete.model_rebuild(raise_errors=False) is False
+
+    # 2. Formerly "known boundary": local TypeVar with string bound pointing to local class + model_rebuild()
+    class _LocalBoundTarget(SQLModelBase):
+        v: int = 1
+
+    _LocalBoundTV = TypeVar('_LocalBoundTV', bound='_LocalBoundTarget')
+
+    class _LocalBoundHolder(SQLModelBase):
+        x: Annotated[list[_LocalBoundTV] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None
+
+    assert _LocalBoundHolder.model_rebuild() is True
+    assert _LocalBoundHolder(x=None).x is None
+    assert _LocalBoundHolder(x=[_LocalBoundTarget(v=5)]).x is not None
+
+    class _BadLocalBoundHolder(SQLModelBase):
+        x: Annotated[list[_LocalBoundTV] | None, BeforeValidator(lambda v: v), Field(max_length=3)] = None
+
+    with pytest.raises(TypeError):
+        _BadLocalBoundHolder.model_rebuild()
+
+    # 3. Subclass overriding model_rebuild with _parent_namespace_depth + 1
+    class _SubA(SQLModelBase):
+        c: '_SubTarget | None' = None  # pyright: ignore[reportUndefinedVariable]
+
+    class _SubB(SQLModelBase):
+        a: Annotated[list[_SubA] | None, PlainSerializer(lambda v: v), Field(max_length=3)] = None
+
+        @classmethod
+        @typing.override
+        def model_rebuild(
+            cls,
+            *,
+            force: bool = False,
+            raise_errors: bool = True,
+            _parent_namespace_depth: int = 2,
+            _types_namespace: Any = None,
+        ) -> bool | None:
+            return super().model_rebuild(
+                force=force,
+                raise_errors=raise_errors,
+                _parent_namespace_depth=_parent_namespace_depth + 1,
+                _types_namespace=_types_namespace,
+            )
+
+    def _call_sub_rebuild() -> bool | None:
+        class _SubTarget(SQLModelBase):
+            v: int = 9
+
+        return _SubB.model_rebuild()
+
+    assert _call_sub_rebuild() is True
+    assert _SubB(a=None).a is None
+
+    # 4. ContextVar isolation: cls is model guard prevents another class built during rebuild from inheriting rebuild_ns
+    class _IncompatibleArbitrary:
+        pass
+
+    class _OuterTrigger(SQLModelBase):
+        t: '_OuterWait | None' = None  # pyright: ignore[reportUndefinedVariable]
+
+        @classmethod
+        @typing.override
+        def __pydantic_on_complete__(cls) -> None:
+            super().__pydantic_on_complete__()
+
+            class _InnerCreatedDuringRebuild(SQLModelBase):
+                x: Annotated[_StrBoundTV | None, PlainSerializer(str), Field(max_length=3)] = None
+
+            assert _InnerCreatedDuringRebuild(x=None).x is None
+
+    class _OuterWait(SQLModelBase):
+        v: int = 1
+
+    assert _OuterTrigger.model_rebuild(
+        _types_namespace={'_OuterWait': _OuterWait, '_ModuleMyStr': _IncompatibleArbitrary}
+    ) is True
