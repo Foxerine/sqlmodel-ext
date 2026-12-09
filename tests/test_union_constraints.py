@@ -5219,6 +5219,168 @@ def test_final14_supplemental_guards() -> None:
         _ = _F14DeferBad.model_rebuild()
 
 
+type _Final14RecBV = list[Annotated['_Final14RecBV', BeforeValidator(lambda v: v), Field(min_length=1)]] | None
+type _Final14RecOk = list['_Final14RecOk'] | Annotated[int, Field(ge=1)] | None
+type _Final14AliasToUnion = _Final14Union
+
+
+def test_final14_r2_b1_result_wrapper_over_fixed_ref_not_polluted_by_later_union() -> None:
+    """Final14 R2-B1: _result_schema wrappers over a valid fixed-ref int must not FP when a later unconstrained union reuses the same ref with int_schema."""
+    class _FixedRefInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref='final14-r2-b1-fixed-ref')
+
+    class _WrapDefault:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.with_default_schema(handler(source), default=5)
+
+    class _WrapCustomError:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.custom_error_schema(handler(source), custom_error_type='e', custom_error_message='e')
+
+    class _WrapJson:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.json_schema(handler(source))
+
+    class _WrapDefs:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.definitions_schema(handler(source), [])
+
+    class _WrapChain:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.chain_schema([core_schema.any_schema(), handler(source)])
+
+    cases: list[tuple[str, Any, tuple[Any, int]]] = [
+        ('before', BeforeValidator(lambda v: v), (5, 2)),
+        ('default', _WrapDefault(), (5, 2)),
+        ('custom_error', _WrapCustomError(), (5, 2)),
+        ('json', _WrapJson(), ('5', 2)),
+        ('definitions', _WrapDefs(), (5, 2)),
+        ('chain', _WrapChain(), (5, 2)),
+    ]
+    for label, wrapper, sample in cases:
+        ann = tuple[Annotated[int, _FixedRefInt(), wrapper, Field(ge=1)], Annotated[_Final14Union, _FixedRefInt()]]
+        bm_cls = create_model(f'_BMR2B1_{label}', x=(ann, ...))
+        assert bm_cls.model_validate({'x': sample}).model_dump() == {'x': (5, 2)}
+
+        sm_cls = type(f'_SMR2B1_{label}', (SQLModelBase,), {'__annotations__': {'x': ann}})
+        assert sm_cls.model_validate({'x': sample}).model_dump() == {'x': (5, 2)}
+
+
+def test_final14_r2_fixed_ref_after_nullable_recursive_and_resolved_mutation_guards() -> None:
+    """Final14 R2 guards: _frozen definition capture (kills M3), nullable-ref overwrite, direct-ref overwrite, recursive alias, resolved-ref mutation."""
+    class _FixedRefInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref='final14-r2-after-ref')
+
+    # 1. AfterValidator over fixed-ref: valid int+after+ge=1 followed by union passes; union+after+ge=1 followed by int rejected (kills _frozen M3)
+    class _SMValidAfterRef(SQLModelBase):
+        x: tuple[
+            Annotated[int, _FixedRefInt(), AfterValidator(lambda v: v), Field(ge=1)],
+            Annotated[_Final14Union, _FixedRefInt()],
+        ]
+
+    assert _SMValidAfterRef.model_validate({'x': (5, 2)}).x == (5, 2)
+
+    with pytest.raises(TypeError, match=r'_BadUnionAfterRef\.x attaches the constraint'):
+        class _BadUnionAfterRef(SQLModelBase):
+            x: tuple[
+                Annotated[_Final14Union, _FixedRefInt(), AfterValidator(lambda v: v), Field(ge=1)],
+                Annotated[int, _FixedRefInt()],
+            ]
+
+    # 2. Nullable with ref overwritten later by int: Pydantic copies nullable at Ge(1) time -> crashes on None -> must reject
+    class _MakeNullRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.nullable_schema(core_schema.int_schema(), ref='final14-r2-null-ref')
+
+    class _MakeIntSameNullRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref='final14-r2-null-ref')
+
+    class _BMNullThenInt(BaseModel):
+        x: tuple[
+            Annotated[int | None, _MakeNullRef(), Field(ge=1)],
+            Annotated[int, _MakeIntSameNullRef()],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMNullThenInt.model_validate({'x': (None, 1)})
+
+    with pytest.raises(TypeError, match=r'_BadNullThenInt\.x attaches the constraint'):
+        class _BadNullThenInt(SQLModelBase):
+            x: tuple[
+                Annotated[int | None, _MakeNullRef(), Field(ge=1)],
+                Annotated[int, _MakeIntSameNullRef()],
+            ]
+
+    # 3. BeforeValidator over fixed-ref int overwritten later by nullable(int): Pydantic validates against current nullable -> crashes on None -> must reject
+    class _BMIntBvThenNull(BaseModel):
+        x: tuple[
+            Annotated[int, _MakeIntSameNullRef(), BeforeValidator(lambda v: v), Field(ge=1)],
+            Annotated[int | None, _MakeNullRef()],
+        ]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMIntBvThenNull.model_validate({'x': (None, None)})
+
+    with pytest.raises(TypeError, match=r'_BadIntBvThenNull\.x attaches the constraint'):
+        class _BadIntBvThenNull(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntSameNullRef(), BeforeValidator(lambda v: v), Field(ge=1)],
+                Annotated[int | None, _MakeNullRef()],
+            ]
+
+    # 4. Recursive alias: back-edge constraint behind BeforeValidator rejected; valid leaf constraint allowed
+    with pytest.raises(TypeError, match=r'_BadRecBV\.x attaches the constraint'):
+        class _BadRecBV(SQLModelBase):
+            x: _Final14RecBV
+
+    class _GoodRecOk(SQLModelBase):
+        x: _Final14RecOk
+
+    assert _GoodRecOk.model_validate({'x': [1, [2, None]]}).x == [1, [2, None]]
+
+    # 5. In-place schema_ref mutation on a definition-ref obtained via resolve_ref_schema rejected
+    class _MutateResolvedRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            plain_ref = handler.generate_schema(_Final14PlainInt)
+            assert plain_ref['type'] == 'definition-ref'
+            resolved = handler.resolve_ref_schema(handler(source))
+            assert resolved['type'] == 'definition-ref'
+            resolved['schema_ref'] = plain_ref['schema_ref']
+            return resolved
+
+    with pytest.raises(TypeError, match=r'_BadMutateResolvedRef\.x attaches the constraint'):
+        class _BadMutateResolvedRef(SQLModelBase):
+            x: Annotated[_Final14AliasToUnion, _MutateResolvedRef(), Field(ge=1)]
+
+
+
 
 
 
