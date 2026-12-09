@@ -34,6 +34,7 @@ from pydantic import (
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
     Json,
+    JsonValue,
     PlainSerializer,
     PlainValidator,
     PydanticSchemaGenerationError,
@@ -53,6 +54,7 @@ from pydantic import (
     create_model,
     field_serializer,
     field_validator,
+    model_serializer,
 )
 from pydantic import Field as PydanticField
 from pydantic.json_schema import JsonSchemaValue, SkipJsonSchema
@@ -4213,5 +4215,170 @@ def test_final10_r2_b2_nullable_wrapping_mutated_copy_of_obtained_nullable_rejec
     with pytest.raises(TypeError, match='attaches the constraint'):
         class _BadRebuiltNullable(SQLModelBase):
             x: Annotated[int | None, _WrapRebuiltNullableInNullable(), Field(ge=1)]
+
+
+def test_final11_supplemental_guards() -> None:
+    """Final11 supplemental guards: field/inline serializers, json_schema_input_type, JsonValue, defer_build json_schema, table cleanup."""
+    # @field_serializer on regular field: return annotation, explicit return_type, wrap mode, wildcard '*'
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadFSerAnn(SQLModelBase):
+            x: int = 1
+
+            @field_serializer('x')
+            def _ser(self, v: int) -> Annotated[bool | int, Field(ge=10)]:
+                return v
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadFSerKwarg(SQLModelBase):
+            x: int = 1
+
+            @field_serializer('x', return_type=Annotated[bool | int, Field(ge=10)])
+            def _ser(self, v: int) -> Any:
+                return v
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadFSerWrap(SQLModelBase):
+            x: int = 1
+
+            @field_serializer('x', mode='wrap')
+            def _ser(self, v: int, nxt: Any) -> Annotated[bool | int, Field(ge=10)]:
+                return nxt(v)
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadFSerWildcard(SQLModelBase):
+            x: int = 1
+
+            @field_serializer('*')
+            def _ser(self, v: Any) -> Annotated[bool | int, Field(ge=10)]:
+                return v
+
+    # PlainSerializer / WrapSerializer return_type with union constraint
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadPlainSerReturn(SQLModelBase):
+            x: Annotated[int, PlainSerializer(lambda v: v, return_type=Annotated[bool | int, Field(ge=10)])]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadWrapSerReturn(SQLModelBase):
+            x: Annotated[int, WrapSerializer(lambda v, h: h(v), return_type=Annotated[bool | int, Field(ge=10)])]
+
+    # @field_validator json_schema_input_type with union constraint
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadFVInputType(SQLModelBase):
+            x: int = 1
+
+            @field_validator('x', mode='before', json_schema_input_type=Annotated[bool | int, Field(ge=10)])
+            @classmethod
+            def _val(cls, v: Any) -> int:
+                return int(v)
+
+    # Built-in recursive union JsonValue + constraint rejected; AllowInfNan / StringConstraints on union vs T | None
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadJsonValue(SQLModelBase):
+            x: Annotated[JsonValue, Field(ge=1)]
+
+    with pytest.raises(TypeError, match='strip_whitespace'):
+        class _BadStrConstraintsUnion(SQLModelBase):
+            x: Annotated[str | int, StringConstraints(strip_whitespace=True)]
+
+    with pytest.raises(TypeError, match='allow_inf_nan'):
+        class _BadAllowInfNanUnion(SQLModelBase):
+            x: Annotated[float | int, AllowInfNan(False)]
+
+    class _GoodOptionalConstraints(SQLModelBase):
+        s: Annotated[str | None, StringConstraints(strip_whitespace=True, min_length=1)] = None
+        f: Annotated[float | None, AllowInfNan(False)] = None
+
+    assert _GoodOptionalConstraints(s=' hi ', f=1.5).model_dump() == {'s': 'hi', 'f': 1.5}
+    assert _GoodOptionalConstraints().model_dump() == {'s': None, 'f': None}
+
+    # defer_build=True rejected model stays incomplete across validate, __init__, and model_json_schema
+    class _BadDeferredAllEntrypoints(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, Field(ge=10)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        _ = _BadDeferredAllEntrypoints.model_validate({'x': 10})
+    assert _BadDeferredAllEntrypoints.__pydantic_complete__ is False
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        _ = _BadDeferredAllEntrypoints.model_json_schema()
+    assert _BadDeferredAllEntrypoints.__pydantic_complete__ is False
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        _ = _BadDeferredAllEntrypoints(x=10)
+    assert _BadDeferredAllEntrypoints.__pydantic_complete__ is False
+
+    # Rejected table class does not leak a table into SQLModel.metadata
+    before_tables = set(SQLModel.metadata.tables.keys())
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadTableNoLeak(SQLModelBase, table=True):
+            __tablename__ = 'final11_bad_table_no_leak'  # pyright: ignore[reportAssignmentType]
+            id: int | None = Field(default=None, primary_key=True)
+            x: Annotated[bool | int, Field(ge=10)] = Field(sa_type=JSON)
+    assert set(SQLModel.metadata.tables.keys()) == before_tables
+
+
+def test_final11_b1_model_serializer_union_constraint_rejected() -> None:
+    """Final11 B1: @model_serializer return_type generates a core schema via _apply_model_serializers and must be checked."""
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadMSAnn(SQLModelBase):
+            x: int = 1
+
+            @model_serializer
+            def _ser(self) -> Annotated[bool | int, Field(ge=10)]:
+                return True
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadMSKwarg(SQLModelBase):
+            x: int = 1
+
+            @model_serializer(return_type=Annotated[bool | int, Field(ge=10)])
+            def _ser(self) -> Any:
+                return True
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadMSWrap(SQLModelBase):
+            x: int = 1
+
+            @model_serializer(mode='wrap')
+            def _ser(self, handler: Any) -> Annotated[Unset | int, Field(ge=1)]:
+                return handler(self)
+
+    class _BadMSFwd(SQLModelBase):
+        x: int = 1
+
+        @model_serializer
+        def _ser(self) -> 'Annotated[_Final11MSFwd, Field(ge=10)]':  # pyright: ignore[reportUndefinedVariable]
+            return True
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        _ = _BadMSFwd.model_rebuild(_types_namespace={'_Final11MSFwd': bool | int})
+    assert _BadMSFwd.__pydantic_complete__ is False
+
+    # Valid controls: nullable single-member return_type allowed; subclass overriding bad deferred parent's serializer allowed
+    class _GoodMSNullable(SQLModelBase):
+        x: int = 1
+
+        @model_serializer
+        def _ser(self) -> Annotated[int | None, Field(ge=1)]:
+            return self.x
+
+    assert _GoodMSNullable(x=5).model_dump() == 5
+
+    class _BadMSDeferredParent(SQLModelBase):
+        model_config = SQLModelExtConfig(defer_build=True)
+        x: int = 1
+
+        @model_serializer
+        def _ser(self) -> Annotated[bool | int, Field(ge=10)]:
+            return True
+
+    class _GoodMSOverrideChild(_BadMSDeferredParent):
+        model_config = SQLModelExtConfig(defer_build=False)
+
+        @model_serializer
+        def _ser_override(self) -> Annotated[int | None, Field(ge=1)]:
+            return self.x
+
+    assert _GoodMSOverrideChild(x=5).model_dump() == 5
+
 
 
