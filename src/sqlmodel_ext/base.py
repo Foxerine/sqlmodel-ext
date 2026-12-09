@@ -2368,6 +2368,9 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
         published in ``_rebuild_namespace`` for the duration of the call, so
         both resolve in one namespace. Pydantic's own behavior is unchanged.
         """
+        if cls.__pydantic_complete__ and not force:
+            # Pydantic's own first step, taken before the caller's frame is looked up (it may not exist).
+            return None
         if _types_namespace is None:
             _types_namespace = (
                 parent_frame_namespace(parent_depth=_parent_namespace_depth, force=True) or {}
