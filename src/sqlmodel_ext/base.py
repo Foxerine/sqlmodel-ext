@@ -520,18 +520,31 @@ if _missing_methods := [name for name in _GENERATE_SCHEMA_METHODS if not callabl
     )
 
 
+_VALUE_WRAPPER_TYPES: typing.Final = frozenset({
+    'nullable', 'missing-sentinel', 'default', 'custom-error', 'json', 'definitions',
+    'function-before', 'function-after', 'function-wrap',
+})
+"""
+Schema types whose ``'schema'`` is handed the whole value.
+
+Not every schema with a ``'schema'`` is one: that of a ``model`` or
+``dataclass`` validates the fields (or the root) of an instance, which is
+what the schema produces.
+"""
+
+
 def _value_children(schema: pydantic_core_schema.CoreSchema) -> list[pydantic_core_schema.CoreSchema]:
     """
     The schemas ``schema`` hands the whole value to.
 
-    That is the ``'schema'`` a wrapper wraps (``nullable``, ``default``,
-    ``function-before`` / ``-after`` / ``-wrap``, ...), the ``steps`` of a
-    ``chain``, both sides of ``json-or-python`` and ``lax-or-strict``. Not the
-    items, fields or choices of a container or union: those get parts of the
-    value. Definition references are not followed.
+    That is the ``'schema'`` a wrapper wraps (``_VALUE_WRAPPER_TYPES``), the
+    ``steps`` of a ``chain``, both sides of ``json-or-python`` and
+    ``lax-or-strict``. Not the items, fields or choices of a container or
+    union, nor what a ``model`` or ``dataclass`` validates: those get parts of
+    the value. Definition references are not followed.
     """
     children: list[pydantic_core_schema.CoreSchema] = []
-    if 'schema' in schema and (inner := schema.get('schema')) is not None:
+    if schema['type'] in _VALUE_WRAPPER_TYPES and (inner := schema.get('schema')) is not None:
         children.append(inner)
     if schema['type'] == 'chain':
         children.extend(schema['steps'])
@@ -1045,7 +1058,7 @@ with warnings.catch_warnings():
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
                 self._derivations[id(copied)] = derivation._replace(schema=copied)
-            if 'schema' in copied and (inner := copied.get('schema')) is not None:
+            if copied['type'] in _VALUE_WRAPPER_TYPES and 'schema' in copied and (inner := copied.get('schema')) is not None:
                 copied['schema'] = self._frozen(inner)
             if copied['type'] == 'chain':
                 copied['steps'] = [self._frozen(step) for step in copied['steps']]
