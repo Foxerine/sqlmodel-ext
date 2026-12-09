@@ -16,6 +16,7 @@ import typing
 import warnings
 from collections.abc import Callable, Iterator
 from decimal import Decimal
+from functools import cached_property
 from typing import Annotated, Any, Final, Generic, Literal, NamedTuple, NewType, Self, TypedDict, TypeVar, Union
 
 import annotated_types as at
@@ -48,6 +49,7 @@ from pydantic import (
     WithJsonSchema,
     WrapSerializer,
     WrapValidator,
+    computed_field,
     create_model,
     field_serializer,
     field_validator,
@@ -4000,4 +4002,205 @@ def test_final10_b4_pydantic_extra_union_constraint_rejected() -> None:
     assert good.model_extra == {'a': None, 'b': 5}
     with pytest.raises(ValidationError):
         _ = _GoodB4ExtraNullable.model_validate({'b': 0})
+
+
+def test_final10_r2_computed_field_and_extra_field_guards() -> None:
+    """Final10 R2: computed fields (with serializers/rebuild), extra field keys/inheritance/string annotation, and multi-requested resolve_ref_schema."""
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadCFProp(SQLModelBase):
+            a: int
+
+            @computed_field
+            @property
+            def y(self) -> Annotated[bool | int, Field(ge=10)]:
+                return True
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadCFExplicitReturnType(SQLModelBase):
+            a: int
+
+            @computed_field(return_type=Annotated[bool | int, Field(ge=10)])
+            @property
+            def y(self) -> Any:
+                return True
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadCFWithFieldSerializer(SQLModelBase):
+            a: int
+
+            @computed_field
+            @property
+            def y(self) -> int:
+                return self.a
+
+            @field_serializer('y', return_type=Annotated[bool | int, Field(ge=10)])
+            def _ser_y(self, v: int) -> Any:
+                return v
+
+    class _BadCFFwd(SQLModelBase):
+        a: int
+
+        @computed_field
+        @property
+        def y(self) -> 'Annotated[_Final10R2CFFwdRef, Field(ge=10)]':  # pyright: ignore[reportUndefinedVariable]
+            return 10
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        _ = _BadCFFwd.model_rebuild(_types_namespace={'_Final10R2CFFwdRef': bool | int})
+    assert _BadCFFwd.__pydantic_complete__ is False
+
+    class _GoodCF(SQLModelBase):
+        a: int
+
+        @computed_field
+        @cached_property
+        def y(self) -> Annotated[int | None, Field(ge=1)]:
+            return self.a
+
+        @computed_field
+        def z(self) -> int:
+            return self.a
+
+    assert _GoodCF(a=5).model_dump() == {'a': 5, 'y': 5, 'z': 5}
+
+    # Extra field keys union constraint
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadExtraKey(SQLModelBase):
+            model_config = SQLModelExtConfig(extra='allow')
+            __pydantic_extra__: dict[Annotated[str | int, PydanticField(min_length=1)], int]
+
+    # Extra field string annotation from a plain mixin (stays str in __annotations__, exercising 2.12 eval_type)
+    class _BadStrExtraMixin:
+        pass
+
+    _BadStrExtraMixin.__annotations__ = {'__pydantic_extra__': 'dict[str, Annotated[bool | int, Field(ge=10)]]'}
+
+    with pytest.raises(TypeError, match='__pydantic_extra__'):
+        class _ChildFromMixinBadStrExtra(SQLModelBase, _BadStrExtraMixin):
+            model_config = SQLModelExtConfig(extra='allow')
+
+    class _GoodStrExtraMixin:
+        pass
+
+    _GoodStrExtraMixin.__annotations__ = {'__pydantic_extra__': 'dict[str, Annotated[int | None, Field(ge=1)]]'}
+
+    class _ChildFromMixinGoodStrExtra(SQLModelBase, _GoodStrExtraMixin):
+        model_config = SQLModelExtConfig(extra='allow')
+        a: int = 1
+
+    assert _ChildFromMixinGoodStrExtra.model_validate({'a': 1, 'k': 5}).model_extra == {'k': 5}
+
+    # Extra field inherited from parent (parent has default extra='forbid', child enables extra='allow')
+    class _ParentExtraForbid(SQLModelBase):
+        __pydantic_extra__: dict[str, Annotated[bool | int, Field(ge=10)]]
+
+    with pytest.raises(TypeError, match='__pydantic_extra__'):
+        class _ChildExtraAllow(_ParentExtraForbid):
+            model_config = SQLModelExtConfig(extra='allow')
+
+    class _ParentGoodExtra(SQLModelBase):
+        __pydantic_extra__: dict[str, Annotated[int | None, Field(ge=1)]]
+
+    class _ChildGoodExtra(_ParentGoodExtra):
+        model_config = SQLModelExtConfig(extra='allow')
+        a: int = 1
+
+    assert _ChildGoodExtra.model_validate({'a': 1, 'k': 5}).model_extra == {'k': 5}
+
+    # Multi-requested resolve_ref_schema: earlier call obtains same ref for a different type
+    class _MultiObtainResolveHook:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'resolve_ref_schema'):
+                return core_schema.int_schema()
+            _ = handler.generate_schema(Annotated[_Final9NullInt, 'tag'])
+            s = handler(source)
+            resolved = handler.resolve_ref_schema(s)
+            return core_schema.nullable_schema(
+                core_schema.no_info_wrap_validator_function(
+                    lambda v, nxt: nxt(None if v == 'empty' else v),
+                    resolved,
+                ),
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadMultiObtainResolve(SQLModelBase):
+            x: Annotated[_Final9NullInt, _MultiObtainResolveHook(), Field(ge=1)]
+
+
+def test_final10_r2_b1_hook_returning_existing_def_ref_does_not_pollute_shared_def() -> None:
+    """Final10 R2-B1: a hook returning a definition-ref to another type must not pollute that shared definition."""
+    class _ReturnPlainIntAlias:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            return handler.generate_schema(_Final9PlainInt)
+
+    class _SharedModel(SQLModelBase):
+        v: int
+
+    class _ReturnSharedModel:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            return handler.generate_schema(_SharedModel)
+
+    # Unconstrained hook on union + constrained plain alias/model in the same field must NOT false-positive
+    class _GoodSharedAliasAfter(SQLModelBase):
+        x: tuple[Annotated[int | str, _ReturnPlainIntAlias()], Annotated[_Final9PlainInt, Field(ge=1)]]
+
+    class _GoodSharedAliasBefore(SQLModelBase):
+        x: tuple[Annotated[_Final9PlainInt, Field(ge=1)], Annotated[int | str, _ReturnPlainIntAlias()]]
+
+    class _GoodSharedModel(SQLModelBase):
+        x: tuple[Annotated[int | str, _ReturnSharedModel()], Annotated[_SharedModel, PydanticField(strict=True)]]
+
+    assert _GoodSharedAliasAfter(x=(1, 5)).x == (1, 5)
+    assert _GoodSharedAliasBefore(x=(5, 1)).x == (5, 1)
+    assert _GoodSharedModel(x=(_SharedModel(v=1), _SharedModel(v=2))).x[1].v == 2
+
+    # Control: constraining the hook output itself on int | str must still be rejected (Q3)
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadHookConstrained(SQLModelBase):
+            x: Annotated[int | str, _ReturnPlainIntAlias(), Field(ge=1)]
+
+
+def test_final10_r2_b2_nullable_wrapping_mutated_copy_of_obtained_nullable_rejected() -> None:
+    """Final10 R2-B2: nullable(wrap(c)) where c is a modified copy or rebuilt nullable must be rejected."""
+    class _WrapMutatedCopyInNullable:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            c = handler(source).copy()
+            c['metadata'] = {'tag': 1}
+            return core_schema.nullable_schema(
+                core_schema.no_info_wrap_validator_function(
+                    lambda v, nxt: nxt(None if v == 'empty' else v),
+                    c,
+                ),
+            )
+
+    class _WrapRebuiltNullableInNullable:
+        def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+            if not hasattr(handler, 'generate_schema'):
+                return core_schema.int_schema()
+            _ = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.no_info_wrap_validator_function(
+                    lambda v, nxt: nxt(None if v == 'empty' else v),
+                    core_schema.nullable_schema(core_schema.int_schema(strict=True)),
+                ),
+            )
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadMutatedCopyIntNull(SQLModelBase):
+            x: Annotated[int | None, _WrapMutatedCopyInNullable(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadMutatedCopyAliasNull(SQLModelBase):
+            x: Annotated[_Final9NullInt, _WrapMutatedCopyInNullable(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadRebuiltNullable(SQLModelBase):
+            x: Annotated[int | None, _WrapRebuiltNullableInNullable(), Field(ge=1)]
+
 
