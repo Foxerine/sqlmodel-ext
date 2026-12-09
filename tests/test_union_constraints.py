@@ -1585,11 +1585,12 @@ def test_pair5_evaluated_paths_alias_push_and_typing_extensions() -> None:
         class _BadStrGenericConstrained(SQLModelBase):
             x: _Pair5StrGenericConstrained[bool | int]
 
-    # Alias to TypeVar whose string constraints collapse to one type (int): requires _evaluated in _type_var_target
-    class _GoodSameIntAlias(SQLModelBase):
-        x: Annotated[_Pair5SameIntAlias, Field(ge=1)]
-
-    assert _GoodSameIntAlias(x=5).x == 5
+    # Alias to TypeVar whose string constraints both evaluate to int: Python would collapse Union[int, int],
+    # but Pydantic builds a two-member union schema and applies ge to it generically (JSON schema
+    # {'$ref': ..., 'ge': 1}), so it is rejected. (This case was allowed while the check read annotations.)
+    with pytest.raises(TypeError, match='attaches the constraint'):
+        class _BadSameIntAlias(SQLModelBase):
+            x: Annotated[_Pair5SameIntAlias, Field(ge=1)]
 
     # 5. Cross-module alias push (typing & typing_extensions) prevents shadowing by model's module
     mod_a_name = '_uc_pair5_alias_mod_a'
@@ -1959,7 +1960,7 @@ def test_final5_b2_unexpected_exception_resets_model_state(monkeypatch: pytest.M
         raise RuntimeError('injected check failure')
 
     with monkeypatch.context() as mp:
-        mp.setattr(base_mod, '_union_level_constraints', _boom)
+        mp.setattr(base_mod._ConstraintRecorder, 'constrained_unions', _boom)
         with pytest.raises(RuntimeError, match='injected check failure'):
             _DefModel(x=1)
         assert _DefModel.__pydantic_complete__ is False
