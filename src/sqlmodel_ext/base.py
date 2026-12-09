@@ -712,6 +712,27 @@ class _TracedHandler(CallbackGetCoreSchemaHandler):
         return schema
 
 
+class _Meaning(NamedTuple):
+    """The definition a reference stood for at one point of generating the field (``_ConstraintRecorder._meanings``)."""
+
+    reference: pydantic_core_schema.DefinitionReferenceSchema
+    ref: str
+    """``reference['schema_ref']`` then; a hook that points the reference elsewhere in place makes this one void."""
+    definition: pydantic_core_schema.CoreSchema
+    validated: bool
+    """
+    Whether the value is validated with ``definition``.
+
+    So for a reference a constraint is applied to (Pydantic constrains a
+    copy of the definition as it is then) and for the copy of one kept as a
+    hook obtained it. Otherwise -- a reference as a hook obtained or
+    returned it -- the value is validated with the definition under ``ref``
+    once the field is complete, which a schema given the same ``ref`` in
+    another place (a hook's fixed ``ref``) may have replaced; ``definition``
+    then tells only what this place's hook made its schema out of.
+    """
+
+
 class _ConstraintApplication(NamedTuple):
     """One value constraint as Pydantic applies it."""
 
@@ -788,10 +809,12 @@ with warnings.catch_warnings():
           obtained). A hook that gives its schema a
           ``ref`` gets back a reference to it; its schema is the definition
           (not so for a reference to a definition it obtained, which is
-          shared). A reference stands for the definition it stood for when a
-          constraint was applied to it, or when a hook obtained it -- a hook may
-          give the same ``ref`` to its schema in several places, each replacing
-          the definition (``_definition``). When the hook's schema is a ``nullable``, Pydantic applies
+          shared). A hook may give the same ``ref`` to its schema in several
+          places, each replacing the definition: a reference is judged by what
+          its definition was made out of where it was used, and by the
+          definition the value is validated with -- the one when a constraint
+          was applied to it (Pydantic constrains a copy), otherwise the last one
+          (``_Meaning``). When the hook's schema is a ``nullable``, Pydantic applies
           the constraint to the schema inside it, which is made out of what the
           hook obtained if a ``nullable`` is left below it -- what it obtained,
           a copy, a definition of ``T | None`` let ``None`` through
@@ -831,12 +854,13 @@ with warnings.catch_warnings():
             super().__init__(config_wrapper, ns_resolver, typevars_map)
             self._applications: list[_ConstraintApplication] = []
             self._derivations: dict[int, _Derivation] = {}
-            self._definitions_at: dict[int, tuple[pydantic_core_schema.CoreSchema, pydantic_core_schema.CoreSchema]] = {}
+            self._meanings: dict[int, _Meaning] = {}
             """
-            By reference: the reference and the definition it stood for when its meaning was fixed (``_definition``).
+            By reference: the definition it stood for where it was used (``_Meaning``).
 
-            That is when a constraint was applied to it, and when a hook
-            obtained it, for the copy kept as obtained (``_frozen``).
+            Recorded when a constraint is applied to it, when a hook obtains it
+            (and for the copy kept as obtained, ``_frozen``), and when a hook
+            returns it; the first one that is not ``validated`` stands.
             """
             self._sources: list[Any] = []
             self._declared_unions: dict[int, bool] = {}
@@ -998,7 +1022,7 @@ with warnings.catch_warnings():
                     schema['type'] == 'definition-ref'
                     and (target := self.defs.get_schema_from_ref(schema['schema_ref'])) is not None
                 ):
-                    self._definitions_at[id(schema)] = (schema, target)
+                    self._meanings[id(schema)] = _Meaning(schema, schema['schema_ref'], target, validated=True)
             # ``False``: Pydantic has emitted these warnings when it generated the field.
             result = super()._apply_single_annotation(schema, metadata, False)
             if result is not schema and result['type'] not in _UNION_SCHEMA_TYPES:
@@ -1027,6 +1051,8 @@ with warnings.catch_warnings():
             def recorded(source: Any) -> pydantic_core_schema.CoreSchema:
                 start = len(traced.obtained)  # this call's, when Pydantic calls the hook more than once
                 schema = wrapped(source)
+                for node in _value_schemas(schema):
+                    self._observe(node)
                 mine = [entry for entry in traced.obtained[start:] if entry.requested == source]
                 declared = None if mine else _Declared(
                     source,
@@ -1099,8 +1125,10 @@ with warnings.catch_warnings():
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
                 self._derivations[id(copied)] = derivation._replace(schema=copied)
-            if schema['type'] == 'definition-ref' and (target := self._definition(schema)) is not None:
-                self._definitions_at[id(copied)] = (copied, target)
+            if schema['type'] == 'definition-ref' and copied['type'] == 'definition-ref':
+                self._observe(schema)
+                if (target := self._definition(schema)) is not None:
+                    self._meanings[id(copied)] = _Meaning(copied, copied['schema_ref'], target, validated=True)
             if copied['type'] in _VALUE_WRAPPER_TYPES and 'schema' in copied and (inner := copied.get('schema')) is not None:
                 copied['schema'] = self._frozen(inner)
             if copied['type'] == 'chain':
@@ -1113,23 +1141,37 @@ with warnings.catch_warnings():
                 copied['strict_schema'] = self._frozen(copied['strict_schema'])
             return copied
 
+        def _meaning(self, reference: pydantic_core_schema.DefinitionReferenceSchema) -> _Meaning | None:
+            """The recorded ``_Meaning`` of ``reference``, unless it has been pointed elsewhere in place since."""
+            meaning = self._meanings.get(id(reference))
+            if meaning is None or meaning.reference is not reference or meaning.ref != reference['schema_ref']:
+                return None
+            return meaning
+
+        def _observe(self, schema: pydantic_core_schema.CoreSchema) -> None:
+            """Record the definition a reference stands for as a hook obtains or returns it, unless recorded already."""
+            if (
+                schema['type'] == 'definition-ref'
+                and self._meaning(schema) is None
+                and (definition := self.defs.get_schema_from_ref(schema['schema_ref'])) is not None
+            ):
+                self._meanings[id(schema)] = _Meaning(schema, schema['schema_ref'], definition, validated=False)
+
         def _definition(
                 self,
                 reference: pydantic_core_schema.DefinitionReferenceSchema,
         ) -> pydantic_core_schema.CoreSchema | None:
             """
-            The definition ``reference`` stands for here.
+            The definition the value is validated with where ``reference`` is.
 
-            That is the one it stood for when its meaning was fixed
-            (``_definitions_at``), or else the one now -- the one Pydantic
-            validates with -- or ``None`` before it exists (a recursive alias
-            referring to itself). A hook may give the same ``ref`` to the schema
-            it makes in each place (``int_schema(ref='x')``): each replaces the
-            definition, which is then the last one.
+            That is the one recorded as ``validated`` (``_Meaning``), or else
+            the one under its ``ref`` -- once the field is complete, the one
+            Pydantic validates with -- or ``None`` before that exists (a
+            recursive alias referring to itself).
             """
-            fixed = self._definitions_at.get(id(reference))
-            if fixed is not None and fixed[0] is reference:
-                return fixed[1]
+            meaning = self._meaning(reference)
+            if meaning is not None and meaning.validated:
+                return meaning.definition
             return self.defs.get_schema_from_ref(reference['schema_ref'])
 
         def _generates_union(self, declared: _Declared, non_null: bool) -> bool:
@@ -1212,9 +1254,23 @@ with warnings.catch_warnings():
                 return self._non_null_part(target, followed | {ref})
             return schema, followed
 
-        def _stands_for_union(self, schema: pydantic_core_schema.CoreSchema, followed: frozenset[str]) -> bool:
-            """Whether ``schema`` stands for a union (see the class docstring); ``followed``: the references already followed."""
-            derivation = self._derivations.get(id(schema))
+        def _stands_for_union(
+                self,
+                schema: pydantic_core_schema.CoreSchema,
+                followed: frozenset[str],
+                *,
+                schemas_only: bool = False,
+        ) -> bool:
+            """
+            Whether ``schema`` stands for a union (see the class docstring).
+
+            ``followed``: the references already followed. ``schemas_only``:
+            judged by the schemas alone, not by what hooks made them out of --
+            for a definition that replaced the one a reference stood for where
+            it was used (``_Meaning``): what another place's hook made it out of
+            does not count here.
+            """
+            derivation = None if schemas_only else self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
                 non_null = derivation.below_nullable and not self._keeps_none(schema, frozenset())
                 if derivation.declared is not None:
@@ -1232,9 +1288,18 @@ with warnings.catch_warnings():
             if schema['type'] == 'definition-ref':
                 ref = schema['schema_ref']
                 target = self._definition(schema)
-                return ref not in followed and target is not None and self._stands_for_union(target, followed | {ref})
+                if ref in followed or target is None:
+                    return False
+                meaning = self._meaning(schema)
+                if not schemas_only and meaning is not None and meaning.definition is not target:
+                    # Replaced since it was used here: made out of what its definition was made out of here,
+                    # validated with the one that replaced it.
+                    return self._stands_for_union(meaning.definition, followed | {ref}) or self._stands_for_union(
+                        target, followed | {ref}, schemas_only=True,
+                    )
+                return self._stands_for_union(target, followed | {ref}, schemas_only=schemas_only)
             if (inner := _result_schema(schema)) is not None:
-                return self._stands_for_union(inner, followed)
+                return self._stands_for_union(inner, followed, schemas_only=schemas_only)
             return schema['type'] in _UNION_SCHEMA_TYPES
 
         def _keeps_none(self, schema: pydantic_core_schema.CoreSchema, followed: frozenset[str]) -> bool:
