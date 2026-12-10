@@ -7162,7 +7162,7 @@ def test_final16_r3_inside_mutual_rebuild_and_inheritance_guards() -> None:
         z: Annotated[int, _MakeIntRef('f16-r3-reb-ok')]
         children: list['_RebOk'] = []
         a: Annotated[int, _UseRefOnly('f16-r3-reb-ok'), Field(ge=1)]
-        b: '_RebUnionAlias'
+        b: '_RebUnionAlias'  # pyright: ignore[reportInvalidTypeForm]  # forward ref defined below for model_rebuild()
 
     _RebUnionAlias = Annotated[int, _MakeUnionRef('f16-r3-reb-ok')]
     _ = _RebOk.model_rebuild()
@@ -7172,22 +7172,62 @@ def test_final16_r3_inside_mutual_rebuild_and_inheritance_guards() -> None:
         z: Annotated[int, _MakeUnionRef('f16-r3-reb-bad')]
         children: list['_RebBad'] = []
         a: Annotated[int, _UseRefOnly('f16-r3-reb-bad'), Field(ge=1)]
-        b: '_RebIntAlias'
+        b: '_RebIntAlias'  # pyright: ignore[reportInvalidTypeForm]  # forward ref defined below for model_rebuild()
 
     _RebIntAlias = Annotated[int, _MakeIntRef('f16-r3-reb-bad')]
     with pytest.raises(TypeError, match=r'_RebBad\.a attaches the constraint'):
         _ = _RebBad.model_rebuild()
     assert _RebBad.__pydantic_complete__ is False
 
-    # 3. Subclass referencing parent class as field type
+    # 3. Subclass referencing parent class as field type (parent/child each guarded independently)
     class _ParentRef(SQLModelBase):
         p: int = 1
+        p_self: '_ParentRef | None' = None
 
     class _ChildRef(_ParentRef):
-        parent: _ParentRef | None = None
+        z: Annotated[int, _MakeIntRef('f16-r4-pc')]
         self_ref: '_ChildRef | None' = None
+        a: Annotated[int, _UseRefOnly('f16-r4-pc'), Field(ge=1)]
+        b: Annotated[int, _MakeUnionRef('f16-r4-pc')]
+        parent: _ParentRef | None = None
 
-    assert _ChildRef(parent=_ParentRef(p=2), self_ref=_ChildRef()).p == 1
+    assert _ChildRef.model_validate({'z': 1, 'a': 5, 'b': 'x', 'parent': {'p': 2}}).a == 5
+
+    # 4. Custom __get_pydantic_core_schema__ FN direction (both no outer ref and custom outer ref) + model_rebuild
+    for idx, use_ref in enumerate((False, True)):
+        ref_k = f'f16-r4-fn-{idx}'
+        with pytest.raises(TypeError, match=r'_SMCustomBad\.a attaches the constraint'):
+            class _SMCustomBad(SQLModelBase):
+                z: Annotated[int, _MakeUnionRef(ref_k)]
+                children: list['_SMCustomBad'] = []
+                a: Annotated[int, _UseRefOnly(ref_k), Field(ge=1)]
+                b: Annotated[int, _MakeIntRef(ref_k)]
+
+                @classmethod
+                def __get_pydantic_core_schema__(
+                    cls, source: Any, handler: GetCoreSchemaHandler,
+                ) -> core_schema.CoreSchema:
+                    if use_ref:
+                        return core_schema.no_info_before_validator_function(
+                            lambda v: v, handler(source), ref=f'f16-r4-outer-{idx}',
+                        )
+                    return core_schema.no_info_before_validator_function(lambda v: v, handler(source))
+
+    class _SMCustomReb(SQLModelBase):
+        z: Annotated[int, _MakeIntRef('f16-r4-creb')]
+        children: list['_SMCustomReb'] = []
+        a: Annotated[int, _UseRefOnly('f16-r4-creb'), Field(ge=1)]
+        b: '_CustomRebUnion'  # pyright: ignore[reportInvalidTypeForm]  # forward ref defined below for model_rebuild()
+
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler(source))
+
+    _CustomRebUnion = Annotated[int, _MakeUnionRef('f16-r4-creb')]
+    _ = _SMCustomReb.model_rebuild()
+    assert _SMCustomReb.model_validate({'z': 1, 'a': 5, 'b': 'x'}).a == 5
 
 
 
