@@ -8962,6 +8962,191 @@ def test_final19_r4_metadata_key_guards() -> None:
             b2: Annotated[_BaseRefInt, _TagMeta()]
 
 
+def test_final20_b1_cached_alias_inline_inside_nullable_not_false_positive() -> None:
+    """B1: ordinary PEP 695 alias with stacked metadata cached on ``Z`` and reused inside ``Z | None`` must not FP."""
+    # Case 1: lax_or_strict hook with Strict(True) + Strict(False) (standard typed metadata, no pyright ignore)
+    class _LaxInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.lax_or_strict_schema(
+                lax_schema=handler.generate_schema(Annotated[int | str, AfterValidator(int)]),
+                strict_schema=handler(source),
+            )
+
+    type _LaxIntAlias = Annotated[int, _LaxInt()]
+
+    class _BMLax(BaseModel):
+        a: Annotated[_LaxIntAlias, Strict(True), Strict(False)]
+        b: Annotated[_LaxIntAlias | None, Strict(True), Strict(False)]
+
+    assert _BMLax.model_validate({'a': '1', 'b': None}).a == 1
+    assert _BMLax.model_validate({'a': '1', 'b': '2'}).b == 2
+
+    # Standalone controls both pass
+    class _SMLaxA(SQLModelBase):
+        a: Annotated[_LaxIntAlias, Strict(True), Strict(False)]
+
+    class _SMLaxB(SQLModelBase):
+        b: Annotated[_LaxIntAlias | None, Strict(True), Strict(False)]
+
+    assert _SMLaxA.model_validate({'a': '1'}).a == 1
+    assert _SMLaxB.model_validate({'b': None}).b is None
+
+    # Combined model: ``b`` receives cached concrete definition inline inside ``nullable``
+    class _SMLaxBoth(SQLModelBase):
+        a: Annotated[_LaxIntAlias, Strict(True), Strict(False)]
+        b: Annotated[_LaxIntAlias | None, Strict(True), Strict(False)]
+
+    assert _SMLaxBoth.model_validate({'a': '1', 'b': None}).a == 1
+    assert _SMLaxBoth.model_validate({'a': '1', 'b': '2'}).b == 2
+
+    # Case 2: after(f, nullable(int)) hook with stacked Strict(strict=None) + Field(ge=1)
+    class _CoerceNoneToZero:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: 0 if v is None else v,
+                core_schema.nullable_schema(handler(source)),
+            )
+
+    type _ZeroIfNone = Annotated[int, _CoerceNoneToZero()]
+
+    class _BMZero(BaseModel):
+        a: Annotated[_ZeroIfNone, Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+        b: Annotated[_ZeroIfNone | None, Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    assert _BMZero.model_validate({'a': 2, 'b': None}).b is None
+    assert _BMZero.model_validate({'a': 2, 'b': 3}).b == 3
+
+    class _SMZeroBoth(SQLModelBase):
+        a: Annotated[_ZeroIfNone, Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+        b: Annotated[_ZeroIfNone | None, Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    assert _SMZeroBoth.model_validate({'a': 2, 'b': None}).b is None
+    assert _SMZeroBoth.model_validate({'a': 2, 'b': 3}).b == 3
+
+
+def test_final20_b2_self_ref_built_model_discriminated_union_hook() -> None:
+    """B2: ``_RecorderDefinitions`` must not hide built self-ref models from ``_apply_discriminator_to_union``."""
+    class _Cat(BaseModel):
+        kind: Literal['cat']
+        friend: '_Cat | None' = None
+
+    class _Dog(BaseModel):
+        kind: Literal['dog']
+        friend: '_Dog | None' = None
+
+    _ = _Cat.model_rebuild()
+    _ = _Dog.model_rebuild()
+
+    seen_types: list[str] = []
+
+    class _ReadDiscriminator:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            seen_types.append(s['type'])
+            assert s['type'] == 'tagged-union'
+            _ = s['discriminator']
+            return s
+
+    class _BMPet(BaseModel):
+        pet: Annotated[_Cat | _Dog, Field(discriminator='kind'), _ReadDiscriminator()]
+
+    bm = _BMPet.model_validate({'pet': {'kind': 'cat'}})
+    assert isinstance(bm.pet, _Cat)
+    assert seen_types == ['tagged-union']
+
+    seen_types.clear()
+
+    class _SMPet(SQLModelBase):
+        pet: Annotated[_Cat | _Dog, Field(discriminator='kind'), _ReadDiscriminator()]
+
+    sm = _SMPet.model_validate({'pet': {'kind': 'cat'}})
+    assert isinstance(sm.pet, _Cat)
+    assert seen_types == ['tagged-union', 'tagged-union']
+
+
+def test_final20_b3_made_alike_does_not_conflate_dict_equal_derivations() -> None:
+    """B3: ``_made_alike`` must not treat dict-equal ``made_from`` schemas with different derivations as identical (Q3)."""
+    type _PlainInt = int
+
+    def _to_int(v: Any) -> int:
+        return int(v)
+
+    class _ToIntPlain:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_plain_validator_function(_to_int)
+
+    class _CoerceToPlainInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return handler.generate_schema(_PlainInt)
+
+    # Control: standalone field is rejected per Q3
+    with pytest.raises(TypeError, match=r'_SMAlone\.b attaches the constraint'):
+        class _SMAlone(SQLModelBase):
+            b: Annotated[bool | int, _ToIntPlain(), _CoerceToPlainInt(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # With field ``a`` warming ``_PlainInt_Strict(strict=None)``, field ``b`` must still be rejected
+    with pytest.raises(TypeError, match=r'_SMBoth\.b attaches the constraint'):
+        class _SMBoth(SQLModelBase):
+            a: Annotated[int, _ToIntPlain(), _CoerceToPlainInt(), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[bool | int, _ToIntPlain(), _CoerceToPlainInt(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+
+def test_final20_supplemental_ordinary_guards() -> None:
+    """Supplemental guards on ordinary patterns: create_model, Unset|None, serializer return types, Json, copy serializer."""
+    # 1. create_model(__base__=SQLModelBase) rejects union constraints
+    with pytest.raises(TypeError, match=r'_DynBad\.x attaches the constraint'):
+        _ = create_model('_DynBad', __base__=SQLModelBase, x=(Annotated[bool | int, Field(ge=1)], ...))
+
+    # 2. Annotated[Unset | None, Field(ge=1)] is rejected on all Pydantic versions
+    with pytest.raises(TypeError, match=r'_SMUnsetNone\.x attaches the constraint'):
+        class _SMUnsetNone(SQLModelBase):
+            x: Annotated[Unset | None, Field(ge=1)] = Unset
+
+    # 3. PlainSerializer / WrapSerializer return_type union constraints are rejected
+    with pytest.raises(TypeError, match=r'_SMPlainSerRet\.x attaches the constraint'):
+        class _SMPlainSerRet(SQLModelBase):
+            x: Annotated[int, PlainSerializer(lambda v: v, return_type=Annotated[bool | int, Field(ge=1)])]
+
+    with pytest.raises(TypeError, match=r'_SMWrapSerRet\.x attaches the constraint'):
+        class _SMWrapSerRet(SQLModelBase):
+            x: Annotated[int, WrapSerializer(lambda v, h: h(v), return_type=Annotated[bool | int, Field(ge=1)])]
+
+    # 4. Shallow-copy serializer on int | None before Field(ge=1) stays allowed
+    class _CopySerializer:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source).copy()
+            s['serialization'] = core_schema.plain_serializer_function_ser_schema(str)
+            return s
+
+    class _SMOrdinaryAllowed(SQLModelBase):
+        a: Annotated[int | None, _CopySerializer(), Field(ge=1)] = None
+        b: Annotated[Json[int] | None, Field(ge=1)] = None
+        c: Annotated[int | None, WithJsonSchema({'type': 'integer'}), Field(ge=1)] = None
+        d: Annotated[SkipJsonSchema[int | None], Field(ge=1)] = None
+
+    inst = _SMOrdinaryAllowed.model_validate({'a': None, 'b': '5', 'c': 3, 'd': None})
+    assert inst.a is None and inst.b == 5 and inst.c == 3 and inst.d is None
+
+    # 5. Json[int | None] with outer constraint is rejected (ge does not push through json schema)
+    with pytest.raises(TypeError, match=r'_SMJsonNullable\.x attaches the constraint'):
+        class _SMJsonNullable(SQLModelBase):
+            x: Annotated[Json[int | None], Field(ge=1)]
+
+
+
 
 
 
