@@ -8815,6 +8815,153 @@ def test_final19_r3_b1_unpacked_cached_metadata_fn() -> None:
             y: Annotated[_UnionAfter, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
 
 
+def test_final19_r4_metadata_key_guards() -> None:
+    """Guards for ``_RecorderDefinitions.metadata_key``: inline ref inside nullable, FieldInfo/Predicate, interleaved caches, unstable repr, and finally-restore."""
+    class _CoerceNoneToZero:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: 0 if v is None else v,
+                core_schema.nullable_schema(handler(source)),
+            )
+
+    type _OptAfter = Annotated[int | None, AfterValidator(lambda v: v)]
+    type _OptToNone = Annotated[int | None, AfterValidator(lambda v: None if v == 0 else v)]
+    type _ZeroIfNone = Annotated[int, _CoerceNoneToZero()]
+    type _MyInt = int
+
+    # 1. Inline ref inside nullable (second Strict(strict=None) sees inline schema['ref'], not definition-ref)
+    class _ChildDoubleStrict(SQLModelBase):
+        v1: Annotated[_OptToNone, Strict(strict=None), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        v2: Annotated[_OptToNone, Strict(strict=None), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+
+    class _BMDoubleStrict(BaseModel):
+        child: _ChildDoubleStrict
+        y: Annotated[_OptToNone | None, Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMDoubleStrict(child=_ChildDoubleStrict(v1=None, v2=None), y=0)
+
+    with pytest.raises(TypeError, match=r'_SMDoubleStrict\.y attaches the constraint'):
+        class _SMDoubleStrict(SQLModelBase):
+            child: _ChildDoubleStrict
+            y: Annotated[_OptToNone | None, Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # 2. FieldInfo with multiple metadata and shared lambda Predicate across child/parent
+    class _ChildOptStrict(SQLModelBase):
+        v1: Annotated[_OptAfter, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        v2: Annotated[_OptAfter, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMFieldInfoMulti\.y attaches the constraint'):
+        class _SMFieldInfoMulti(SQLModelBase):
+            child: _ChildOptStrict
+            y: Annotated[_OptAfter, PydanticField(strict=None, ge=1)]
+
+    pred_lam = at.Predicate(lambda _v: True)
+
+    class _ChildPred(SQLModelBase):
+        v1: Annotated[_OptAfter, pred_lam]
+        v2: Annotated[_OptAfter, pred_lam]
+
+    with pytest.raises(TypeError, match=r'_SMPred\.y attaches the constraint'):
+        class _SMPred(SQLModelBase):
+            child: _ChildPred
+            y: Annotated[_OptAfter, pred_lam, Field(ge=1)]
+
+    # 3. Interleaved child _unpacked and parent _definitions caches (ZeroIfNone, OptAfter, Q3)
+    class _ChildZeroStrict(SQLModelBase):
+        z1: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        z2: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+
+    class _SMZeroAfterChild(SQLModelBase):
+        child: _ChildZeroStrict
+        a: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        b: Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    assert _SMZeroAfterChild.model_validate({'child': {'z1': None, 'z2': 1}, 'a': None, 'b': 5}).b == 5
+
+    class _SMZeroSandwich(SQLModelBase):
+        a: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        child: _ChildZeroStrict
+        b: Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    assert _SMZeroSandwich.model_validate({'a': None, 'child': {'z1': None, 'z2': 1}, 'b': 5}).b == 5
+
+    with pytest.raises(TypeError, match=r'_SMOptAfterChild2\.b attaches the constraint'):
+        class _SMOptAfterChild2(SQLModelBase):
+            child: _ChildOptStrict
+            a: Annotated[_OptAfter, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[_OptAfter, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    class _TurnIntoMyInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_MyInt)
+
+    class _ChildMyIntStrict(SQLModelBase):
+        m1: Annotated[_MyInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        m2: Annotated[_MyInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMQ3Interleaved\.b attaches the constraint'):
+        class _SMQ3Interleaved(SQLModelBase):
+            child: _ChildMyIntStrict
+            a: Annotated[_MyInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[bool | int, _TurnIntoMyInt(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # 4. Unstable __repr__ metadata
+    class _UnstableMeta:
+        def __init__(self) -> None:
+            self.n = 0
+
+        @typing.override
+        def __repr__(self) -> str:
+            self.n += 1
+            return f'UnstableMeta({self.n})'
+
+    um = _UnstableMeta()
+
+    class _SMUnstableOk(SQLModelBase):
+        x: Annotated[_ZeroIfNone, um, Field(ge=1)]
+
+    assert _SMUnstableOk.model_validate({'x': 5}).x == 5
+
+    with pytest.raises(TypeError, match=r'_SMUnstableBad\.x attaches the constraint'):
+        class _SMUnstableBad(SQLModelBase):
+            x: Annotated[_OptAfter, um, Field(ge=1)]
+
+    # 5. metadata_key restored in finally: stale key from an earlier field must not hide an _unpacked ref during judgment
+    class _TagMeta:
+        @typing.override
+        def __repr__(self) -> str:
+            return 'TAG'
+
+    class _BaseRefInt:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref='f19_r4_base')
+
+    class _UnpackedCollidingUnion:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            ref = 'f19_r4_base_TAG'
+            return core_schema.definitions_schema(
+                core_schema.definition_reference_schema(ref),
+                [core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()], ref=ref)],
+            )
+
+    with pytest.raises(TypeError, match=r'_SMStaleKey\.u attaches the constraint'):
+        class _SMStaleKey(SQLModelBase):
+            u: Annotated[_UnpackedCollidingUnion, Field(ge=1)]
+            b: Annotated[_BaseRefInt, _TagMeta()]
+
+
+
 
 
 
