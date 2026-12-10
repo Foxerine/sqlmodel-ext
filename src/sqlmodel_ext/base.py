@@ -780,6 +780,15 @@ class _Meaning(NamedTuple):
     hook obtained it. ``None``: the definition under ``ref`` once the field
     is complete.
     """
+    moved: bool = False
+    """
+    With ``validated``: whether the definition it was copied from had been replaced or changed in place by then (``_ConstraintRecorder._changed``).
+
+    Without ``validated``, the definition under ``ref`` is asked as the model
+    is complete.
+    """
+    shape: tuple[_Node, ...] = ()
+    """With ``validated``: its ``_shape`` when copied, to tell whether a schema it shares with the definition it was copied from has been changed in place since."""
 
 
 class _ConstraintApplication(NamedTuple):
@@ -940,6 +949,8 @@ with warnings.catch_warnings():
             """``_generates_union`` results by the derivation's schema (and ``non_null``), so that each is generated once."""
             self._none_kept: dict[tuple[int, frozenset[str], int | None], bool] = {}
             """``_keeps_none`` answers, asked only once every place is generated."""
+            self._firsts: dict[str, tuple[pydantic_core_schema.CoreSchema, tuple[_Node, ...]]] = {}
+            """By ``ref``: the first definition a reference to it stood for (``_observe``), with its ``_shape`` then (``_changed``)."""
             self._probing: bool = False
             """Set on the generator ``_generates_union`` makes, which does not probe in turn."""
             self._probe_parent_namespace: MappingNamespace | None = None
@@ -1147,10 +1158,13 @@ with warnings.catch_warnings():
                 # judged here by the schemas alone, and ``schema`` as everything here (``_Derivation.elsewhere`` and
                 # ``here``, on each copy kept of it from now on). The constraint is attached to ``schema`` and applied
                 # to what that definition validates: judged at both. A reference ``schema`` is recorded as where it
-                # is used, as when Pydantic does apply the metadata below.
+                # is used, as when Pydantic does apply the metadata below. Unless it was made out of what ``schema``
+                # stands for (``_made_of``, the same alias constrained alike in two places): then it is what
+                # Pydantic would make here, and judged as made.
                 if schema['type'] == 'definition-ref':
                     self._observe(schema)
-                self._kept[id(result)] = subject
+                if not self._made_of(result, schema):
+                    self._kept[id(result)] = subject
                 if application is not None:
                     self._applications.append(self._applications[application]._replace(schema=self._copied(result)))
                 return result
@@ -1161,7 +1175,12 @@ with warnings.catch_warnings():
                     # one) replaces the definition, a hook may change it in place.
                     self._observe(schema)
                     if (meaning := self._meaning(schema)) is not None:
-                        self._meanings[id(schema)] = meaning._replace(validated=self._copied(target))
+                        validated = self._copied(target)
+                        self._meanings[id(schema)] = meaning._replace(
+                            validated=validated,
+                            moved=self._changed(schema['schema_ref'], target),
+                            shape=_shape(validated),
+                        )
                 if result['type'] not in _UNION_SCHEMA_TYPES:
                     self._derivations[id(result)] = _Derivation(result, (subject,), below_nullable=False, declared=None)
             return result
@@ -1277,7 +1296,12 @@ with warnings.catch_warnings():
                             validated = self._frozen(target)
                         finally:
                             self._freezing.discard(ref)
-                    self._meanings[id(copied)] = meaning._replace(reference=copied, validated=validated)
+                    self._meanings[id(copied)] = meaning._replace(
+                        reference=copied,
+                        validated=validated,
+                        moved=meaning.moved if target is meaning.validated else self._changed(ref, target),
+                        shape=_shape(validated),
+                    )
             if copied['type'] in _VALUE_WRAPPER_TYPES and 'schema' in copied and (inner := copied.get('schema')) is not None:
                 copied['schema'] = self._frozen(inner)
             if copied['type'] == 'chain':
@@ -1307,19 +1331,108 @@ with warnings.catch_warnings():
                 return None
             return meaning
 
+        def _made_of(self, kept: pydantic_core_schema.CoreSchema, schema: pydantic_core_schema.CoreSchema) -> bool:
+            """
+            Whether ``kept``, a definition Pydantic returned from what it keeps for metadata applied to ``schema``'s ``ref``, was made out of what ``schema`` stands for here.
+
+            So when it was made out of ``schema`` itself, or out of a reference
+            to the same definition as ``schema``, made alike where each was
+            first used (the same alias in two places; not a definition one hook
+            gave a fixed ``ref`` and another refers to by name) and neither
+            replaced nor changed in place since (``_replaced``) -- and
+            ``schema`` is not itself one returned from what Pydantic keeps, made
+            elsewhere (``_kept``). Otherwise, or when it is not known what
+            ``kept`` was made out of, not.
+            """
+            derivation = self._derivations.get(id(kept))
+            if derivation is None or derivation.schema is not kept or derivation.elsewhere or id(schema) in self._kept:
+                return False
+            return all(
+                source is schema
+                or (
+                    source['type'] == 'definition-ref'
+                    and schema['type'] == 'definition-ref'
+                    and source['schema_ref'] == schema['schema_ref']
+                    and (source_meaning := self._meaning(source)) is not None
+                    and (meaning := self._meaning(schema)) is not None
+                    and self._made_alike(source_meaning.made, meaning.made)
+                    and not self._replaced(source, frozenset())
+                    and not self._replaced(schema, frozenset())
+                )
+                for source in derivation.made_from
+            )
+
+        def _made_alike(self, first: pydantic_core_schema.CoreSchema, second: pydantic_core_schema.CoreSchema) -> bool:
+            """Whether two copies of a definition (``_Meaning.made``) were made alike: neither by a hook, or both by the same (``_Derivation`` other than its ``schema``)."""
+            first_derivation = self._derivations.get(id(first))
+            second_derivation = self._derivations.get(id(second))
+            if first_derivation is None or first_derivation.schema is not first:
+                return second_derivation is None or second_derivation.schema is not second
+            if second_derivation is None or second_derivation.schema is not second:
+                return False
+            return first_derivation._replace(schema=second) == second_derivation
+
+        def _changed(self, ref: str, definition: pydantic_core_schema.CoreSchema) -> bool:
+            """
+            Whether ``definition``, under ``ref``, is another one than the first met there, or that one changed in place since.
+
+            Only then may a reference be validated with a definition other than
+            the one it was made out of where it was used (a hook's fixed ``ref``
+            in another place, a hook changing a definition in place): what it
+            was made out of is judged otherwise (``_stands_for_union``). A
+            ``ref`` never met is taken as changed.
+            """
+            if (first := self._firsts.get(ref)) is None:
+                return True
+            return definition is not first[0] or _shape(definition) != first[1]
+
+        def _replaced(
+                self,
+                reference: pydantic_core_schema.DefinitionReferenceSchema,
+                followed: frozenset[str],
+        ) -> bool:
+            """
+            Whether what ``reference`` is validated with may be another than what it was made out of (``_changed``), references in ``followed`` not followed again.
+
+            Its definition (``_definition``), and every definition a reference
+            in that one's value chain is validated with in turn: a copy Pydantic
+            made of a definition shares the schemas below it with that one, and
+            still refers to the others by name.
+            """
+            ref = reference['schema_ref']
+            if ref in followed:
+                return False
+            meaning = self._meaning(reference)
+            if meaning is not None and meaning.validated is not None:
+                if meaning.moved or _shape(meaning.validated) != meaning.shape:
+                    return True
+                definition = meaning.validated
+            else:
+                live = self.defs.get_schema_from_ref(ref)
+                if live is None or self._changed(ref, live):
+                    return True
+                definition = live
+            return any(
+                self._replaced(node, followed | {ref})
+                for node in _value_schemas(definition)
+                if node['type'] == 'definition-ref'
+            )
+
         def _observe(self, schema: pydantic_core_schema.CoreSchema) -> None:
             """
             Record the definition a reference stands for where it is first used (``_Meaning.made``), unless recorded already.
 
             Kept as it is then (``_frozen``): a hook may change a definition it
             resolved in place. The reference is recorded before the definition
-            is copied, which may refer to itself.
+            is copied, which may refer to itself. The first definition met under
+            its ``ref`` is kept as well (``_firsts``).
             """
             if (
                 schema['type'] == 'definition-ref'
                 and self._meaning(schema) is None
                 and (definition := self.defs.get_schema_from_ref(schema['schema_ref'])) is not None
             ):
+                _ = self._firsts.setdefault(schema['schema_ref'], (definition, _shape(definition)))
                 self._meanings[id(schema)] = _Meaning(schema, schema['schema_ref'], definition, None)
                 self._meanings[id(schema)] = _Meaning(schema, schema['schema_ref'], self._frozen(definition), None)
 
@@ -1473,6 +1586,7 @@ with warnings.catch_warnings():
                         and node['type'] == 'definition-ref'
                         and (ref := node['schema_ref']) in obtained_refs
                         and ref not in followed
+                        and self._replaced(node, followed)
                         and (target := self._definition(node)) is not None
                         and self._validates_union(target, followed | {ref}, non_null=made_non_null)
                     ):
@@ -1489,11 +1603,13 @@ with warnings.catch_warnings():
                 if ref in followed or target is None:
                     return False
                 meaning = self._meaning(schema)
-                if meaning is not None and meaning.made is not target:
-                    # Made out of what its definition was where it was first used here (replaced, or changed in
-                    # place, since), validated with the one it is validated with.
-                    return self._stands_for_union(meaning.made, followed | {ref}, non_null=non_null) or self._validates_union(
-                        target, followed | {ref}, non_null=non_null,
+                if meaning is not None:
+                    # Made out of what its definition was where it was first used here; should that have been
+                    # replaced or changed in place since, validated with the one it is validated with. Only then: by
+                    # structure, a hook's schema made of a ``nullable`` stands for a union even where what it returns
+                    # is the hook's own.
+                    return self._stands_for_union(meaning.made, followed | {ref}, non_null=non_null) or (
+                        self._replaced(schema, followed) and self._validates_union(target, followed | {ref}, non_null=non_null)
                     )
                 return self._stands_for_union(target, followed | {ref}, non_null=non_null)
             if (inner := _result_schema(schema)) is not None:
