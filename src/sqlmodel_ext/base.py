@@ -541,6 +541,9 @@ if not callable(getattr(type(GenerateSchema(ConfigWrapper({}, check=False)).defs
     )
 
 
+_NOTHING_CHOSEN: typing.Final[frozenset[int | str]] = frozenset()
+"""No hook's own choices gone through yet (``_ConstraintRecorder._validates_union``)."""
+
 _VALUE_WRAPPER_TYPES: typing.Final = frozenset({
     'nullable', 'missing-sentinel', 'default', 'custom-error', 'json', 'definitions',
     'function-before', 'function-after', 'function-wrap',
@@ -621,8 +624,16 @@ class _Derivation(NamedTuple):
     """
     A copy of a definition Pydantic returned from what it keeps for metadata applied to a ``ref`` (``<ref>_<repr(metadata)>``), made in an earlier place.
 
-    Judged by the schemas alone: the hooks of that place made it, not this
-    one's (``_ConstraintRecorder._apply_single_annotation``).
+    What the value is validated with is judged by the schemas alone: the
+    hooks of that place made it, not this one's. What the constraint is
+    attached to here is ``here`` (``_ConstraintRecorder._apply_single_annotation``).
+    """
+    here: tuple[pydantic_core_schema.CoreSchema, ...] = ()
+    """
+    With ``elsewhere``: the schema Pydantic was applying the metadata to where it returned the definition.
+
+    Judged as everything else here is: what this place's hooks made it out
+    of counts (a union a hook turned into ``int`` before ``Strict``).
     """
 
 
@@ -904,8 +915,16 @@ with warnings.catch_warnings():
             self._freezing: set[str] = set()
             """The references whose definition ``_frozen`` is copying, so that one handing the value on to itself ends."""
             self._sources: list[Any] = []
-            self._kept: set[int] = set()
-            """The definitions Pydantic returned from what it keeps for metadata applied to a ``ref`` (``_apply_single_annotation``)."""
+            self._kept: dict[int, pydantic_core_schema.CoreSchema] = {}
+            """
+            By definition Pydantic returned from what it keeps for metadata applied to a ``ref``: the schema it was applied to there (``_apply_single_annotation``).
+
+            Kept with each copy of the definition made from then on in the same
+            place (``_copied``, ``_Derivation.here``); a place starts with none
+            (``_place``).
+            """
+            self._probes: dict[int, tuple[Self, pydantic_core_schema.CoreSchema] | None] = {}
+            """``_probed`` results by the hook's ``_Declared``."""
             self._declared_unions: dict[tuple[int, bool], bool] = {}
             """``_generates_union`` results by the derivation's schema, so that each is generated once."""
             self._probing: bool = False
@@ -963,16 +982,16 @@ with warnings.catch_warnings():
             places: list[tuple[int, str, int]] = []
             with cls._for_model(model, parent_namespace) as recorder:
                 if model.model_config.get('extra') == 'allow':
-                    places.append((2, '__pydantic_extra__', len(recorder._applications)))
+                    places.append(recorder._place(2, '__pydantic_extra__'))
                     recorder._generate_extras_schemas(model)
                 for name, field_info in model.model_fields.items():
-                    places.append((0, name, len(recorder._applications)))
+                    places.append(recorder._place(0, name))
                     _ = recorder._common_field_schema(name, field_info, decorators)
                 for name, decorator in decorators.computed_fields.items():
-                    places.append((1, name, len(recorder._applications)))
+                    places.append(recorder._place(1, name))
                     _ = recorder._computed_field_schema(dataclasses.replace(decorator), decorators.field_serializers)
                 if serializers:
-                    places.append((3, serializers[-1].cls_var_name, len(recorder._applications)))
+                    places.append(recorder._place(3, serializers[-1].cls_var_name))
                     # Pydantic applies the last one to the model schema; a stand-in takes the ``serialization`` it sets.
                     _ = recorder._apply_model_serializers(pydantic_core_schema.any_schema(), serializers)
                 ends = [*(start for _, _, start in places[1:]), len(recorder._applications)]
@@ -982,6 +1001,16 @@ with warnings.catch_warnings():
                 ]
             for _, name, unions in sorted(found, key=lambda place: place[0]):  # stable: as generated within each
                 yield name, unions
+
+        def _place(self, reported: int, name: str) -> tuple[int, str, int]:
+            """
+            Start generating a place (``constrained_unions``): where it is reported, its name, its first application.
+
+            What Pydantic returned from its kept definitions in the place before
+            (``_kept``) is not what the constraints of this one are attached to.
+            """
+            self._kept.clear()
+            return reported, name, len(self._applications)
 
         @classmethod
         @contextlib.contextmanager
@@ -1098,10 +1127,11 @@ with warnings.catch_warnings():
                 # Pydantic keeps what it made applying metadata to a schema with a ``ref`` (or to a reference) as a
                 # definition under ``<ref>_<repr(metadata)>``, and returns that definition when it meets the two
                 # again -- made out of whatever the ``ref`` stood for then, which a hook's fixed ``ref`` may have
-                # replaced since. It is not made out of ``schema``: made in an earlier place, it is judged here by
-                # the schemas alone (``_Derivation.elsewhere``, on each copy kept of it from now on). The constraint is
-                # attached to ``schema`` and applied to what that definition validates: judged at both.
-                self._kept.add(id(result))
+                # replaced since. It is not made out of ``schema``: made in an earlier place, what it validates is
+                # judged here by the schemas alone, and ``schema`` as everything here (``_Derivation.elsewhere`` and
+                # ``here``, on each copy kept of it from now on). The constraint is attached to ``schema`` and applied
+                # to what that definition validates: judged at both.
+                self._kept[id(result)] = schema
                 if application is not None:
                     self._applications.append(self._applications[application]._replace(schema=self._copied(result)))
                 return result
@@ -1246,9 +1276,9 @@ with warnings.catch_warnings():
             copied = copy.copy(schema)
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
-                self._derivations[id(copied)] = derivation._replace(
-                    schema=copied, elsewhere=derivation.elsewhere or id(schema) in self._kept,
-                )
+                if (here := self._kept.get(id(schema))) is not None:
+                    derivation = derivation._replace(elsewhere=True, here=(here,))
+                self._derivations[id(copied)] = derivation._replace(schema=copied)
             return copied
 
         def _meaning(self, reference: pydantic_core_schema.DefinitionReferenceSchema) -> _Meaning | None:
@@ -1318,7 +1348,23 @@ with warnings.catch_warnings():
             and a declared type that still cannot be generated are judged by
             whether the type is written as a union itself.
             """
-            if not self._probing:
+            if (probed := self._probed(declared)) is not None:
+                probe, schema = probed
+                return probe._stands_for_union(schema, frozenset(), non_null=non_null)
+            origin = get_origin(declared.annotation)
+            if origin is not types.UnionType and origin is not TYPING_UNION:
+                return False
+            return not non_null or len([arg for arg in get_args(declared.annotation) if arg is not types.NoneType]) > 1
+
+        def _probed(self, declared: _Declared) -> tuple[Self, pydantic_core_schema.CoreSchema] | None:
+            """
+            The declared type generated again in the context the hook was handed it, with the generator that did (``_generates_union``), once per hook.
+
+            ``None`` inside a probe, and when it still cannot be generated.
+            """
+            if self._probing:
+                return None
+            if id(declared) not in self._probes:
                 probe = type(self)(
                     ConfigWrapper({**declared.config_wrapper.config_dict, 'arbitrary_types_allowed': True}, check=False),
                     NsResolver(namespaces_tuple=declared.namespace, parent_namespace=self._probe_parent_namespace),
@@ -1331,22 +1377,24 @@ with warnings.catch_warnings():
                     if declared.field_name is not None:
                         pushed.enter_context(probe.field_name_stack.push(declared.field_name))
                     try:
-                        schema = probe.generate_schema(declared.annotation)
+                        self._probes[id(declared)] = (probe, probe.generate_schema(declared.annotation))
                     except Exception:  # still cannot be generated, whatever Pydantic or a hook raised
-                        schema = None
-                if schema is not None:
-                    return probe._stands_for_union(schema, frozenset(), non_null=non_null)
+                        self._probes[id(declared)] = None
+            return self._probes[id(declared)]
+
+        def _declared_keeps_none(self, declared: _Declared) -> bool:
+            """Whether the declared type lets ``None`` through (``_keeps_none`` of it generated again, ``_probed``), or else is written as a union with ``None``."""
+            if (probed := self._probed(declared)) is not None:
+                probe, schema = probed
+                return probe._keeps_none(schema, frozenset())
             origin = get_origin(declared.annotation)
-            if origin is not types.UnionType and origin is not TYPING_UNION:
-                return False
-            return not non_null or len([arg for arg in get_args(declared.annotation) if arg is not types.NoneType]) > 1
+            return (origin is types.UnionType or origin is TYPING_UNION) and types.NoneType in get_args(declared.annotation)
 
         def _stands_for_union(
                 self,
                 schema: pydantic_core_schema.CoreSchema,
                 followed: frozenset[str],
                 *,
-                schemas_only: bool = False,
                 non_null: bool = False,
         ) -> bool:
             """
@@ -1355,15 +1403,6 @@ with warnings.catch_warnings():
             ``followed``: the references already followed, not followed again
             (a recursive alias would otherwise lead back to it without end).
 
-            ``schemas_only``: judged by the schemas alone, not by what hooks
-            made them out of -- for a definition made in another place that
-            this one is validated with (a schema given the same ``ref`` there
-            replaced the one used here, ``_Meaning``; or Pydantic returned what
-            it kept for the same metadata, ``_Derivation.elsewhere``). What
-            another place's hook made it out of does not count here; what its
-            schema hands the value on to does, except what the hook obtained
-            for another type (``_Derivation.chosen``).
-
             ``non_null``: the inside of the outer ``nullable`` layers, reached
             through references and wrappers returning their inner schema's
             result (``_result_schema``). Inside a ``nullable`` only further
@@ -1371,35 +1410,31 @@ with warnings.catch_warnings():
             non-``None`` member itself (``N | None`` with ``type N = int | None``
             keeps ``N``, a union). A schema a hook made is made out of the
             non-``None`` part of what it was made out of.
+
+            A definition made in another place that this one is validated with
+            -- a schema given the same ``ref`` there replaced the one used here
+            (``_Meaning``), or Pydantic returned what it kept for the same
+            metadata (``_Derivation.elsewhere``) -- is judged by the schemas
+            alone (``_validates_union``).
             """
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
-                schemas_only = schemas_only or derivation.elsewhere
                 made_non_null = non_null or (derivation.below_nullable and not self._keeps_none(schema, frozenset()))
-                if not schemas_only:
-                    if derivation.declared is not None:
-                        if (key := (id(schema), made_non_null)) not in self._declared_unions:
-                            self._declared_unions[key] = self._generates_union(derivation.declared, made_non_null)
-                        if self._declared_unions[key]:
-                            return True
-                    elif any(
-                        self._stands_for_union(made_from, followed, non_null=made_non_null)
-                        for made_from in derivation.made_from
-                    ):
+                if derivation.elsewhere:
+                    # Made in an earlier place, returned here for what the constraint is attached to here.
+                    return any(
+                        self._stands_for_union(here, followed, non_null=made_non_null) for here in derivation.here
+                    ) or self._validates_union(schema, followed, non_null=non_null)
+                if derivation.declared is not None:
+                    if (key := (id(schema), made_non_null)) not in self._declared_unions:
+                        self._declared_unions[key] = self._generates_union(derivation.declared, made_non_null)
+                    if self._declared_unions[key]:
                         return True
-                else:
-                    # Validated with here, made in another place: what it was made out of does not count, what it
-                    # hands the value on to does (``after(f, handler(source))`` given the ``ref`` replaced here, a copy
-                    # of it, its inside, another hook's schema around it).
-                    chosen = {id(part) for part in derivation.chosen}
-                    chosen_refs = _mentioned_refs(derivation.chosen) if derivation.chosen else set[str]()
-                    if any(
-                        self._stands_for_union(child, followed, schemas_only=True, non_null=made_non_null)
-                        for child in _value_children(schema)
-                        if id(child) not in chosen
-                        and not (child['type'] == 'definition-ref' and child['schema_ref'] in chosen_refs)
-                    ):
-                        return True
+                elif any(
+                    self._stands_for_union(made_from, followed, non_null=made_non_null)
+                    for made_from in derivation.made_from
+                ):
+                    return True
                 # What the hook obtained is judged as obtained. A reference to it its schema still hands the value on
                 # to (``after(f, handler(source))``) is validated with the definition under it once the model is
                 # complete, which a schema given the same ``ref`` in another place may have replaced since. Only
@@ -1418,7 +1453,7 @@ with warnings.catch_warnings():
                         and (ref := node['schema_ref']) in obtained_refs
                         and ref not in followed
                         and (target := self._definition(node)) is not None
-                        and self._stands_for_union(target, followed | {ref}, schemas_only=True, non_null=made_non_null)
+                        and self._validates_union(target, followed | {ref}, non_null=made_non_null)
                     ):
                         return True
                 # Made out of no union, but a hook's schema may be one itself: a reference to a definition it gave a
@@ -1426,33 +1461,81 @@ with warnings.catch_warnings():
             if non_null and schema['type'] == 'nullable':
                 # The first schema inside that is not ``nullable`` (Pydantic moves a constraint through each layer).
                 inside = next(node for node in _value_schemas(schema['schema']) if node['type'] != 'nullable')
-                return self._stands_for_union(inside, followed, schemas_only=schemas_only)
+                return self._stands_for_union(inside, followed)
             if schema['type'] == 'definition-ref':
                 ref = schema['schema_ref']
                 target = self._definition(schema)
                 if ref in followed or target is None:
                     return False
                 meaning = self._meaning(schema)
-                if not schemas_only and meaning is not None and meaning.made is not target:
+                if meaning is not None and meaning.made is not target:
                     # Made out of what its definition was where it was first used here (replaced, or changed in
                     # place, since), validated with the one it is validated with.
-                    return self._stands_for_union(meaning.made, followed | {ref}, non_null=non_null) or self._stands_for_union(
-                        target, followed | {ref}, schemas_only=True, non_null=non_null,
+                    return self._stands_for_union(meaning.made, followed | {ref}, non_null=non_null) or self._validates_union(
+                        target, followed | {ref}, non_null=non_null,
                     )
-                return self._stands_for_union(target, followed | {ref}, schemas_only=schemas_only, non_null=non_null)
+                return self._stands_for_union(target, followed | {ref}, non_null=non_null)
             if (inner := _result_schema(schema)) is not None:
-                return self._stands_for_union(inner, followed, schemas_only=schemas_only, non_null=non_null)
+                return self._stands_for_union(inner, followed, non_null=non_null)
+            return schema['type'] in _UNION_SCHEMA_TYPES
+
+        def _validates_union(
+                self,
+                schema: pydantic_core_schema.CoreSchema,
+                followed: frozenset[str],
+                *,
+                non_null: bool = False,
+                chosen: frozenset[int | str] = _NOTHING_CHOSEN,
+        ) -> bool:
+            """
+            Whether the value ``schema`` validates is a union, judged by the schemas alone (``followed``, ``non_null`` as ``_stands_for_union``).
+
+            For a definition made in another place that this one is validated
+            with: what another place's hook made a schema out of does not count
+            here. What the schema hands the value on to does -- its inside, a
+            copy of what it obtained, another hook's schema around that --
+            except what a hook obtained for another type than it was handed
+            (``_Derivation.chosen``: an input it parses, its own choice):
+            ``chosen`` holds those of the hooks' schemas gone through, by
+            identity and by the references they mention.
+            """
+            if id(schema) in chosen or (schema['type'] == 'definition-ref' and schema['schema_ref'] in chosen):
+                return False
+            derivation = self._derivations.get(id(schema))
+            if derivation is not None and derivation.schema is schema:
+                made_non_null = non_null or (derivation.below_nullable and not self._keeps_none(schema, frozenset()))
+                if derivation.chosen:
+                    chosen = chosen | {id(part) for part in derivation.chosen} | _mentioned_refs(derivation.chosen)
+                return any(
+                    self._validates_union(child, followed, non_null=made_non_null, chosen=chosen)
+                    for child in _value_children(schema)
+                )
+            if non_null and schema['type'] == 'nullable':
+                inside = next(node for node in _value_schemas(schema['schema']) if node['type'] != 'nullable')
+                return self._validates_union(inside, followed, chosen=chosen)
+            if schema['type'] == 'definition-ref':
+                ref = schema['schema_ref']
+                target = self._definition(schema)
+                if ref in followed or target is None:
+                    return False
+                return self._validates_union(target, followed | {ref}, non_null=non_null, chosen=chosen)
+            if (inner := _result_schema(schema)) is not None:
+                return self._validates_union(inner, followed, non_null=non_null, chosen=chosen)
             return schema['type'] in _UNION_SCHEMA_TYPES
 
         def _keeps_none(self, schema: pydantic_core_schema.CoreSchema, followed: frozenset[str]) -> bool:
             """
-            Whether a ``nullable`` is among the schemas ``schema`` hands the value to (``_value_schemas``), references followed.
+            Whether ``None`` may come out of what ``schema`` hands the value to (``_value_schemas``), references followed.
 
             A hook's schema below its own outer ``nullable`` that hands the
-            value on to one -- what it obtained, a copy of it, a definition of
-            ``T | None`` -- lets ``None`` through to the constraint. Judged as
-            the field schema is complete: the definitions are all there, and
-            the schema is the one the constraint applies to.
+            value on to a ``nullable`` -- what it obtained, a copy of it, a
+            definition of ``T | None`` -- lets ``None`` through to the
+            constraint; so does one that hands it on to another hook's schema
+            made out of what lets ``None`` through, unless that one is itself
+            the non-``None`` part (below its own ``nullable``, ``None`` kept out):
+            ``PlainValidator`` on ``int | None`` returns ``None``. Judged as the
+            model is complete: the definitions are all there, and the schema is
+            the one the constraint applies to.
             """
             for node in _value_schemas(schema):
                 if node['type'] == 'nullable':
@@ -1462,6 +1545,18 @@ with warnings.catch_warnings():
                     and (ref := node['schema_ref']) not in followed
                     and (target := self._definition(node)) is not None
                     and self._keeps_none(target, followed | {ref})
+                ):
+                    return True
+                derivation = self._derivations.get(id(node))
+                if (
+                    node is not schema
+                    and derivation is not None
+                    and derivation.schema is node
+                    and not (derivation.below_nullable and not self._keeps_none(node, followed))
+                    and (
+                        (derivation.declared is not None and self._declared_keeps_none(derivation.declared))
+                        or any(self._keeps_none(made_from, followed) for made_from in derivation.made_from)
+                    )
                 ):
                     return True
             return False
