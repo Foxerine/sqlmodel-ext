@@ -8957,8 +8957,9 @@ def test_final19_r4_metadata_key_guards() -> None:
 
     with pytest.raises(TypeError, match=r'_SMStaleKey\.u attaches the constraint'):
         class _SMStaleKey(SQLModelBase):
-            u: Annotated[_UnpackedCollidingUnion, Field(ge=1)]
-            b: Annotated[_BaseRefInt, _TagMeta()]
+            b1: Annotated[_BaseRefInt, _TagMeta()]
+            u: Annotated[_UnpackedCollidingUnion, at.Ge(1)]
+            b2: Annotated[_BaseRefInt, _TagMeta()]
 
 
 
