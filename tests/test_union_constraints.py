@@ -8205,3 +8205,88 @@ def test_final18_b3_keeps_none_checks_root_derivation_across_ref_and_made_from()
             x: Annotated[_POpaque, PlainValidator(_empty_to_none), _WrapNullableAfter(), Field(ge=1)]
 
 
+def test_final18_r2_keeps_none_here_and_normal_guards() -> None:
+    """``_keeps_none`` checks ``here`` on ``elsewhere`` derivations (R2-M4), rejects cached black-box ``PlainValidator``, and has no FP on normal aliases / ``ByteSize``."""
+    def _empty_to_none(v: Any) -> Any:
+        return None if v == '' else v
+
+    def _identity(v: Any) -> Any:
+        return v
+
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _MakePlainRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_plain_validator_function(_empty_to_none, ref=self.ref)
+
+    class _WrapNullableAfterWhole:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.no_info_after_validator_function(_identity, handler(source)),
+            )
+
+    class _WrapNullableAfterNonNull:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            assert s['type'] == 'nullable'
+            return core_schema.nullable_schema(
+                core_schema.no_info_after_validator_function(_identity, s['schema']),
+            )
+
+    # 1. `here` path in `_keeps_none` on an `elsewhere` derivation (via Predicate copying cached def)
+    with pytest.raises(TypeError, match=r'_SMHereViaPred\.b attaches the constraint'):
+        class _SMHereViaPred(SQLModelBase):
+            a: Annotated[int, _MakeIntRef('f18-r2-here'), Strict(strict=None)]
+            b: Annotated[
+                int | None,
+                _MakePlainRef('f18-r2-here'),
+                Strict(strict=None),
+                at.Predicate(lambda _v: True),
+                _WrapNullableAfterWhole(),
+                Field(ge=1),
+            ]
+
+    # 2. Cached black-box PlainValidator from field a crashes BaseModel on field b -> must reject
+    class _BMBlackBoxCached(BaseModel):
+        a: Annotated[int | None, _MakePlainRef('f18-r2-bb'), Strict(strict=None)]
+        b: Annotated[Annotated[int, _MakeIntRef('f18-r2-bb'), Strict(strict=None)] | None, _WrapNullableAfterNonNull(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMBlackBoxCached(a=1, b='')  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMBlackBoxCached\.b attaches the constraint'):
+        class _SMBlackBoxCached(SQLModelBase):
+            a: Annotated[int | None, _MakePlainRef('f18-r2-bb'), Strict(strict=None)]
+            b: Annotated[Annotated[int, _MakeIntRef('f18-r2-bb'), Strict(strict=None)] | None, _WrapNullableAfterNonNull(), Field(ge=1)]
+
+    # 3. Normal type aliases & ByteSize under WrapNullableAfterNonNull stay allowed
+    type _MyInt = int
+    type _MySafePlain = Annotated[int, PlainValidator(lambda x: int(x))]
+
+    class _SMNormal(SQLModelBase):
+        a: Annotated[_MyInt, Strict(strict=None)]
+        b: Annotated[Annotated[_MyInt, Strict(strict=None)] | None, _WrapNullableAfterNonNull(), Field(ge=1)]
+        c: Annotated[_MySafePlain | None, _WrapNullableAfterNonNull(), Field(ge=1)]
+        d: Annotated[ByteSize | None, _WrapNullableAfterNonNull(), Field(ge=1)]
+
+    inst = _SMNormal(a=1, b=None, c='5', d='1KB')  # pyright: ignore[reportArgumentType]
+    assert inst.b is None and inst.c == 5 and inst.d == 1000
+
+
+
