@@ -7504,6 +7504,184 @@ def test_final17_b3_replacement_ref_after_union_rejected_and_controls() -> None:
     assert _SMSelfGenOk(a=12, b=3).a == 12
 
 
+def test_final17_r2_b1_replacement_ref_nested_copy_and_unwrapped_rejected() -> None:
+    """``schemas_only`` walks value children down through nested/copied/unwrapped hooks while excluding ``chosen``."""
+    class _HIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _HAfterRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(lambda v: v, handler(source), ref=self.ref)
+
+    class _HAfterCopyRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(lambda v: v, handler(source).copy(), ref=self.ref)
+
+    class _HAfterInnerRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s: Any = handler(source)
+            return core_schema.no_info_after_validator_function(lambda v: v, s['schema'], ref=self.ref)
+
+    # 1. Two-layer AfterValidator + HAfterRef (no .copy())
+    class _BMTwoLayer(BaseModel):
+        a: Annotated[int, _HIntRef('f17-r2-b1-2l'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[int | None, AfterValidator(lambda v: v), _HAfterRef('f17-r2-b1-2l')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMTwoLayer(a=None, b=None)  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMTwoLayer\.a attaches the constraint'):
+        class _SMTwoLayer(SQLModelBase):
+            a: Annotated[int, _HIntRef('f17-r2-b1-2l'), BeforeValidator(lambda v: v), Field(ge=10)]
+            b: Annotated[int | None, AfterValidator(lambda v: v), _HAfterRef('f17-r2-b1-2l')]
+
+    # 2. Copy of obtained schema inside after(..., ref=...)
+    class _BMCopy(BaseModel):
+        a: Annotated[int, _HIntRef('f17-r2-b1-cp'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[int | None, _HAfterCopyRef('f17-r2-b1-cp')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMCopy(a=None, b=None)  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMCopy\.a attaches the constraint'):
+        class _SMCopy(SQLModelBase):
+            a: Annotated[int, _HIntRef('f17-r2-b1-cp'), BeforeValidator(lambda v: v), Field(ge=10)]
+            b: Annotated[int | None, _HAfterCopyRef('f17-r2-b1-cp')]
+
+    # 3. Unwrapped inner s['schema'] from BeforeValidator inside after(..., ref=...)
+    class _BMInner(BaseModel):
+        a: Annotated[int, _HIntRef('f17-r2-b1-in'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[int | None, BeforeValidator(lambda v: v), _HAfterInnerRef('f17-r2-b1-in')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMInner(a=None, b=None)  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMInner\.a attaches the constraint'):
+        class _SMInner(SQLModelBase):
+            a: Annotated[int, _HIntRef('f17-r2-b1-in'), BeforeValidator(lambda v: v), Field(ge=10)]
+            b: Annotated[int | None, BeforeValidator(lambda v: v), _HAfterInnerRef('f17-r2-b1-in')]
+
+    # 4. Control: chosen alias ref (generate_schema of another type) excluded under schemas_only
+    type _ParseInput = str | int
+
+    class _HAfterChosenAlias:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: int(v), handler.generate_schema(_ParseInput), ref=self.ref,
+            )
+
+    class _SMChosenAliasOk(SQLModelBase):
+        a: Annotated[int, _HIntRef('f17-r2-b1-ch'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[int, _HAfterChosenAlias('f17-r2-b1-ch')]
+
+    assert _SMChosenAliasOk(a=15, b=3).a == 15
+
+
+def test_final17_r2_b2_non_null_judges_result_wrapper_derivation() -> None:
+    """``non_null`` checks a ``before``/result wrapper's own derivation before unwrapping ``_result_schema``."""
+    class _HBeforeNullableInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.no_info_before_validator_function(
+                lambda v: v, core_schema.nullable_schema(core_schema.int_schema()),
+            )
+
+    class _RebuildNullableInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.nullable_schema(core_schema.int_schema())
+
+    # 1. bool | int | None -> before(nullable(int)) -> ReN -> ge=10 rejected (Q3)
+    with pytest.raises(TypeError, match=r'_SMBeforeUnion\.a attaches the constraint'):
+        class _SMBeforeUnion(SQLModelBase):
+            a: Annotated[bool | int | None, _HBeforeNullableInt(), _RebuildNullableInt(), Field(ge=10)]
+
+    # 2. Control: int | None -> before(nullable(int)) -> ReN -> ge=10 allowed (non-None part is int)
+    class _SMBeforeIntOk(SQLModelBase):
+        a: Annotated[int | None, _HBeforeNullableInt(), _RebuildNullableInt(), Field(ge=10)]
+
+    assert _SMBeforeIntOk(a=15).a == 15
+    assert _SMBeforeIntOk(a=None).a is None
+
+
+def test_final17_r2_b3_kept_cache_elsewhere_does_not_pollute_clean_field() -> None:
+    """A cached definition reused in another field is judged ``elsewhere`` (``schemas_only``), not by the creator's Q3."""
+    class _HTurnUnionIntoIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref=self.ref)
+
+    class _HIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _ToDef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler(source)
+
+    # 1. Field a has no constraint; Field b (pure int) hits cached int_schema -> allowed, matching BaseModel
+    class _BMOk(BaseModel):
+        a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r2-b3-ok'), Strict(strict=None), _ToDef()]
+        b: Annotated[int, _HIntRef('f17-r2-b3-ok'), Strict(strict=None), Field(ge=10)]
+
+    assert _BMOk(a=1, b=15).b == 15
+
+    class _SMOk(SQLModelBase):
+        a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r2-b3-ok'), Strict(strict=None), _ToDef()]
+        b: Annotated[int, _HIntRef('f17-r2-b3-ok'), Strict(strict=None), Field(ge=10)]
+
+    assert _SMOk(a=1, b=15).b == 15
+
+    # 2. Control: Field a itself constraining after conversion is still rejected by Q3 even if Field b also hits cache
+    with pytest.raises(TypeError, match=r'_SMCreatorConstrained\.a attaches the constraint'):
+        class _SMCreatorConstrained(SQLModelBase):
+            a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r2-b3-cc'), Strict(strict=None), _ToDef(), Field(ge=10)]
+            b: Annotated[int, _HIntRef('f17-r2-b3-cc'), Strict(strict=None)]
+
+
+
 
 
 
