@@ -8468,5 +8468,170 @@ def test_final19_supplemental_normal_guards() -> None:
         assert _SMDeferredBadTable.__pydantic_complete__ is False
 
 
+def test_final19_r2_normal_cache_hit_guards() -> None:
+    """Normal PEP 695 alias hitting Pydantic's ``<ref>_<repr(metadata)>`` cache across fields stays allowed for single types and rejected for unions."""
+    class _CoerceNoneToZero:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: 0 if v is None else v,
+                core_schema.nullable_schema(handler(source)),
+            )
+
+        def __get_pydantic_json_schema__(
+            self, cs: core_schema.CoreSchema, handler: GetJsonSchemaHandler,
+        ) -> JsonSchemaValue:
+            return {'type': 'integer'}
+
+    type _ZeroIfNone = Annotated[int, _CoerceNoneToZero()]
+    type _NullableInt = int | None
+    type _UnionAlias = bool | int
+
+    class _BMTwoFields(BaseModel):
+        a: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        b: Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+        c: Annotated[_ZeroIfNone | None, Strict(strict=None), Field(ge=1)] = None  # pyright: ignore[reportArgumentType]
+        d: list[Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]] = Field(default_factory=list)  # pyright: ignore[reportArgumentType]
+        e: dict[str, Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]] = Field(default_factory=dict)  # pyright: ignore[reportArgumentType]
+
+    assert _BMTwoFields.model_validate({'a': None, 'b': 5, 'c': None, 'd': [2], 'e': {'k': 3}}).b == 5
+    with pytest.raises(ValidationError):
+        _ = _BMTwoFields.model_validate({'a': 1, 'b': None})
+
+    class _SMTwoFields(SQLModelBase):
+        a: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        b: Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+        c: Annotated[_ZeroIfNone | None, Strict(strict=None), Field(ge=1)] = None  # pyright: ignore[reportArgumentType]
+        d: list[Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]] = Field(default_factory=list)  # pyright: ignore[reportArgumentType]
+        e: dict[str, Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]] = Field(default_factory=dict)  # pyright: ignore[reportArgumentType]
+
+    assert _SMTwoFields.model_validate({'a': None, 'b': 5, 'c': None, 'd': [2], 'e': {'k': 3}}).b == 5
+    with pytest.raises(ValidationError):
+        _ = _SMTwoFields.model_validate({'a': 1, 'b': None})
+
+    # Negative controls: union aliases hitting cache still rejected
+    with pytest.raises(TypeError, match=r'_SMNullableCache\.b attaches the constraint'):
+        class _SMNullableCache(SQLModelBase):
+            a: Annotated[_NullableInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[_NullableInt, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMUnionCache\.b attaches the constraint'):
+        class _SMUnionCache(SQLModelBase):
+            a: Annotated[_UnionAlias, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[_UnionAlias, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+
+def test_final19_r2_b1_unpacked_child_model_alias_fn() -> None:
+    """R2-B1: pre-built nested model unpacking a shared validator-wrapped union alias must not hide the union from constraints on a sibling field."""
+    type _OptAfter = Annotated[int | None, AfterValidator(lambda v: v)]
+    type _UnionAfter = Annotated[bool | int, AfterValidator(lambda v: v)]
+    type _UnionPlain = Annotated[bool | int, PlainValidator(lambda v: 1)]
+    type _OptWrap = Annotated[int | None, WrapValidator(lambda v, h: h(v))]
+
+    # Two fields per alias so clean_schema keeps each alias in _SMChild.__pydantic_core_schema__['definitions']
+    class _SMChild(SQLModelBase):
+        v1a: _OptAfter
+        v1b: _OptAfter
+        v2a: _UnionAfter
+        v2b: _UnionAfter
+        v3a: _UnionPlain
+        v3b: _UnionPlain
+        v4a: _OptWrap
+        v4b: _OptWrap
+
+    class _BMOptAfter(BaseModel):
+        child: _SMChild
+        x: Annotated[_OptAfter, Field(ge=1)]
+
+    sample_child = _SMChild(v1a=None, v1b=None, v2a=1, v2b=1, v3a=1, v3b=1, v4a=None, v4b=None)
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMOptAfter(child=sample_child, x=None)
+
+    with pytest.raises(TypeError, match=r'_SMOptAfter\.x attaches the constraint'):
+        class _SMOptAfter(SQLModelBase):
+            child: _SMChild
+            x: Annotated[_OptAfter, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SMUnionAfter\.x attaches the constraint'):
+        class _SMUnionAfter(SQLModelBase):
+            child: _SMChild
+            x: Annotated[_UnionAfter, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SMUnionPlain\.x attaches the constraint'):
+        class _SMUnionPlain(SQLModelBase):
+            child: _SMChild
+            x: Annotated[_UnionPlain, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SMOptWrap\.x attaches the constraint'):
+        class _SMOptWrap(SQLModelBase):
+            child: _SMChild
+            x: Annotated[_OptWrap, Field(ge=1)]
+
+
+def test_final19_r2_b2_unpacked_child_model_shared_alias_fp() -> None:
+    """R2-B2: pre-built nested model unpacking a shared normal alias must not trigger ``_changed`` / ``elsewhere`` false positive on a later cached field."""
+    class _CoerceNoneToZero:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: 0 if v is None else v,
+                core_schema.nullable_schema(handler(source)),
+            )
+
+        def __get_pydantic_json_schema__(
+            self, cs: core_schema.CoreSchema, handler: GetJsonSchemaHandler,
+        ) -> JsonSchemaValue:
+            return {'type': 'integer'}
+
+    type _ZeroIfNone = Annotated[int, _CoerceNoneToZero()]
+
+    class _SMZeroChild(SQLModelBase):
+        z1: _ZeroIfNone
+        z2: _ZeroIfNone
+
+    class _BMParent(BaseModel):
+        x: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        child: _SMZeroChild
+        y: Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    assert _BMParent.model_validate({'x': None, 'child': {'z1': 1, 'z2': 2}, 'y': 5}).y == 5
+    with pytest.raises(ValidationError):
+        _ = _BMParent.model_validate({'x': 1, 'child': {'z1': 1, 'z2': 2}, 'y': None})
+
+    class _SMParent(SQLModelBase):
+        x: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        child: _SMZeroChild
+        y: Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    assert _SMParent.model_validate({'x': None, 'child': {'z1': 1, 'z2': 2}, 'y': 5}).y == 5
+    with pytest.raises(ValidationError):
+        _ = _SMParent.model_validate({'x': 1, 'child': {'z1': 1, 'z2': 2}, 'y': None})
+
+
+def test_final19_r2_b3_made_of_drops_ref_derivation_q3_fn() -> None:
+    """R2-B3: ``_made_of`` must not treat a Q3 hook returning a shared alias's ref as identical to a plain use of that alias."""
+    type _MyInt = int
+
+    class _TurnIntoMyInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_MyInt)
+
+    # Control: single field rejects (Q3)
+    with pytest.raises(TypeError, match=r'_SMCtrl\.b attaches the constraint'):
+        class _SMCtrl(SQLModelBase):
+            b: Annotated[bool | int, _TurnIntoMyInt(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # With field `a` warming the `<ref>_Strict(strict=None)` cache, field `b` must still reject (Q3)
+    with pytest.raises(TypeError, match=r'_SMCachedQ3\.b attaches the constraint'):
+        class _SMCachedQ3(SQLModelBase):
+            a: Annotated[_MyInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[bool | int, _TurnIntoMyInt(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+
+
 
 
