@@ -558,13 +558,23 @@ class _RecorderDefinitions(_PydanticDefinitions):
     reference here was made out of would change. Kept apart, they are found
     by ``get_schema_from_ref`` alone: a type met here is generated here --
     the same definition, its hooks seen -- and one generated here is not
-    replaced. What a built model validates itself is not checked.
+    replaced. Not what Pydantic keeps for metadata applied to a ``ref``
+    (``metadata_key``): what a built model made for the same metadata on the
+    same alias was made by hooks not seen here. What a built model validates
+    itself is not checked.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._unpacked: dict[str, pydantic_core_schema.CoreSchema] = {}
         """The definitions ``unpack_definitions`` met, by reference: the first under each."""
+        self.metadata_key: str | None = None
+        """
+        While Pydantic applies metadata (``_ConstraintRecorder._apply_single_annotation``): the reference it looks up what it keeps for it under, ``<ref>_<repr(metadata)>``.
+
+        Not looked up among the definitions kept apart: Pydantic applies the
+        metadata here instead.
+        """
 
     @typing.override
     def unpack_definitions(self, schema: pydantic_core_schema.DefinitionsSchema) -> pydantic_core_schema.CoreSchema:
@@ -576,8 +586,8 @@ class _RecorderDefinitions(_PydanticDefinitions):
 
     @typing.override
     def get_schema_from_ref(self, ref: str) -> pydantic_core_schema.CoreSchema | None:
-        """The definition under ``ref``: generated here, otherwise kept apart."""
-        if (schema := super().get_schema_from_ref(ref)) is not None:
+        """The definition under ``ref``: generated here, otherwise kept apart (unless ``ref`` is the ``metadata_key``)."""
+        if (schema := super().get_schema_from_ref(ref)) is not None or ref == self.metadata_key:
             return schema
         return self._unpacked.get(ref)
 
@@ -1190,8 +1200,18 @@ with warnings.catch_warnings():
                 application = len(self._applications)
                 self._applications.append(_ConstraintApplication(subject, names, self._sources[-1] if self._sources else None))
             target = self.defs.get_schema_from_ref(schema['schema_ref']) if schema['type'] == 'definition-ref' else None
-            # ``False``: Pydantic has emitted these warnings when it generated the field.
-            result = super()._apply_single_annotation(schema, metadata, False)
+            # What Pydantic keeps for the metadata is looked up under ``<ref>_<repr(metadata)>``, ``ref`` the schema's own
+            # or, for a reference, the one it refers to: not among a built model's definitions (``_RecorderDefinitions``).
+            key = schema.get('ref')
+            if key is None and schema['type'] == 'definition-ref':
+                key = schema['schema_ref']
+            outer_key = self.defs.metadata_key
+            self.defs.metadata_key = None if key is None else f'{key}_{metadata!r}'
+            try:
+                # ``False``: Pydantic has emitted these warnings when it generated the field.
+                result = super()._apply_single_annotation(schema, metadata, False)
+            finally:
+                self.defs.metadata_key = outer_key
             if result is not schema and (ref := result.get('ref')) is not None and self.defs.get_schema_from_ref(ref) is result:
                 # Pydantic keeps what it made applying metadata to a schema with a ``ref`` (or to a reference) as a
                 # definition under ``<ref>_<repr(metadata)>``, and returns that definition when it meets the two
