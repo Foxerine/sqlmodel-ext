@@ -31,7 +31,7 @@ from collections.abc import Sequence
 from contextvars import ContextVar
 from typing import Any, NamedTuple, Self, get_args, get_origin
 
-from pydantic import AliasChoices, BaseModel, GetCoreSchemaHandler, model_validator
+from pydantic import AliasChoices, BaseModel, Discriminator, GetCoreSchemaHandler, model_validator
 from pydantic import Field as PydanticField
 from pydantic._internal._config import ConfigWrapper  # Internal API: a model's config as Pydantic's schema generation reads it; same signature 2.12 - 2.14
 from pydantic._internal._generate_schema import GenerateSchema  # Internal API: subclassed by _ConstraintRecorder; the overridden methods have the same signatures 2.12 - 2.14 and are checked at import
@@ -502,6 +502,7 @@ _UNION_SCHEMA_TYPES: typing.Final = frozenset({'union', 'tagged-union', 'nullabl
 
 _GENERATE_SCHEMA_METHODS: typing.Final = (
     '_apply_annotations',
+    '_apply_discriminator_to_union',
     '_apply_model_serializers',
     '_apply_single_annotation',
     '_common_field_schema',
@@ -590,6 +591,24 @@ class _RecorderDefinitions(_PydanticDefinitions):
         if (schema := super().get_schema_from_ref(ref)) is not None or ref == self.metadata_key:
             return schema
         return self._unpacked.get(ref)
+
+    @contextlib.contextmanager
+    def all_stored(self) -> Generator[None]:
+        """
+        The definitions kept apart stored among the others meanwhile (those not generated here), as Pydantic stores them.
+
+        For Pydantic's code that reads them directly rather than through
+        ``get_schema_from_ref`` (applying a discriminator to a union of models
+        built already), generating nothing meanwhile.
+        """
+        added = {ref: definition for ref, definition in self._unpacked.items() if ref not in self._definitions}
+        self._definitions.update(added)
+        try:
+            yield
+        finally:
+            for ref, definition in added.items():
+                if self._definitions.get(ref) is definition:
+                    del self._definitions[ref]
 
 
 _NOTHING_CHOSEN: typing.Final[frozenset[int]] = frozenset()
@@ -734,6 +753,11 @@ class _Node(NamedTuple):
             tuple(id(child) for child in _value_children(schema)),
             schema['schema_ref'] if schema['type'] == 'definition-ref' else None,
         )
+
+
+def _same_objects(first: Sequence[object], second: Sequence[object]) -> bool:
+    """Whether two sequences hold the same objects (by identity), in the same order."""
+    return len(first) == len(second) and all(one is other for one, other in zip(first, second, strict=True))
 
 
 def _shape(schema: pydantic_core_schema.CoreSchema) -> tuple[_Node, ...]:
@@ -1181,6 +1205,16 @@ with warnings.catch_warnings():
                 _ = self._sources.pop()
 
         @typing.override
+        def _apply_discriminator_to_union(
+                self,
+                schema: pydantic_core_schema.CoreSchema,
+                discriminator: str | Discriminator | None,
+        ) -> pydantic_core_schema.CoreSchema:
+            """Pydantic's, reading a built model's definitions as Pydantic does (``_RecorderDefinitions.all_stored``)."""
+            with self.defs.all_stored():
+                return super()._apply_discriminator_to_union(schema, discriminator)
+
+        @typing.override
         def _apply_single_annotation(
                 self,
                 schema: pydantic_core_schema.CoreSchema,
@@ -1397,16 +1431,10 @@ with warnings.catch_warnings():
             """
             Whether ``kept``, a definition Pydantic returned from what it keeps for metadata applied to ``schema``'s ``ref``, was made out of what ``schema`` stands for here.
 
-            So when it was made out of ``schema`` itself, or out of a reference
-            to the same definition as ``schema``, the two references made alike
-            (neither by a hook, or both by the same: ``handler.generate_schema``
-            of an alias, for a declared union, is not the alias itself) as their
-            definitions where each was first used (the same alias in two places;
-            not a definition one hook gave a fixed ``ref`` and another refers to
-            by name), neither replaced nor changed in place since (``_replaced``) -- and
-            ``schema`` is not itself one returned from what Pydantic keeps, made
-            elsewhere (``_kept``). Otherwise, or when it is not known what
-            ``kept`` was made out of, not.
+            So when what it was made out of stands for the same as ``schema``
+            (``_same_input``), and ``schema`` is not itself one returned from
+            what Pydantic keeps, made elsewhere (``_kept``). Otherwise, or when
+            it is not known what ``kept`` was made out of, not.
             """
             derivation = self._derivations.get(id(kept))
             if (
@@ -1417,31 +1445,77 @@ with warnings.catch_warnings():
                 or id(schema) in self._kept
             ):
                 return False
-            return all(
-                source is schema
-                or (
-                    source['type'] == 'definition-ref'
-                    and schema['type'] == 'definition-ref'
-                    and source['schema_ref'] == schema['schema_ref']
-                    and self._made_alike(source, schema)
-                    and (source_meaning := self._meaning(source)) is not None
-                    and (meaning := self._meaning(schema)) is not None
-                    and self._made_alike(source_meaning.made, meaning.made)
-                    and not self._replaced(source, frozenset())
-                    and not self._replaced(schema, frozenset())
-                )
-                for source in derivation.made_from
+            return all(self._same_input(source, schema) for source in derivation.made_from)
+
+        def _same_input(self, first: pydantic_core_schema.CoreSchema, second: pydantic_core_schema.CoreSchema) -> bool:
+            """
+            Whether two schemas metadata is applied to stand for the same.
+
+            So when they are one, or stand for the same definition
+            (``_definition_made``), made alike where each was first used (the
+            same alias in two places; not a definition one hook gave a fixed
+            ``ref`` and another refers to by name) -- and two references made
+            alike themselves (neither by a hook, or both by the same:
+            ``handler.generate_schema`` of an alias, for a declared union, is not
+            the alias itself), a reference and the definition itself (Pydantic
+            puts what it returned for the same metadata as it is inside a
+            ``nullable``) only if the reference was not made by a hook.
+            """
+            if first is second:
+                return True
+            if (first_made := self._definition_made(first)) is None or (second_made := self._definition_made(second)) is None:
+                return False
+            if first_made[0] != second_made[0] or not self._made_alike(first_made[1], second_made[1]):
+                return False
+            if first['type'] == 'definition-ref' and second['type'] == 'definition-ref':
+                return self._made_alike(first, second)
+            return not any(
+                (derivation := self._derivations.get(id(reference))) is not None and derivation.schema is reference
+                for reference in (first, second)
+                if reference['type'] == 'definition-ref'
             )
 
+        def _definition_made(self, schema: pydantic_core_schema.CoreSchema) -> tuple[str, pydantic_core_schema.CoreSchema] | None:
+            """
+            The definition ``schema`` stands for, and what it was made out of.
+
+            For a reference, its ``ref`` and the definition where it was first
+            used here (``_Meaning.made``); for the definition under a ``ref``
+            itself, that ``ref`` and the definition. ``None`` for any other
+            schema, and for one replaced or changed in place since (``_replaced``,
+            ``_changed``).
+            """
+            if schema['type'] == 'definition-ref':
+                meaning = self._meaning(schema)
+                if meaning is None or self._replaced(schema, frozenset()):
+                    return None
+                return schema['schema_ref'], meaning.made
+            if (ref := schema.get('ref')) is None or self.defs.get_schema_from_ref(ref) is not schema or self._changed(ref, schema):
+                return None
+            return ref, schema
+
         def _made_alike(self, first: pydantic_core_schema.CoreSchema, second: pydantic_core_schema.CoreSchema) -> bool:
-            """Whether two schemas -- two references, two copies of a definition (``_Meaning.made``) -- were made alike: neither by a hook, or both by the same (``_Derivation`` other than its ``schema``)."""
+            """
+            Whether two schemas -- two references, two copies of a definition (``_Meaning.made``) -- were made alike: neither by a hook, or both by the same.
+
+            The same: copies of one ``_Derivation`` (``_copied``), its schemas
+            the same objects; schemas equal in value may stand for different
+            things, as what made them is recorded by identity.
+            """
             first_derivation = self._derivations.get(id(first))
             second_derivation = self._derivations.get(id(second))
             if first_derivation is None or first_derivation.schema is not first:
                 return second_derivation is None or second_derivation.schema is not second
             if second_derivation is None or second_derivation.schema is not second:
                 return False
-            return first_derivation._replace(schema=second) == second_derivation
+            return (
+                _same_objects(first_derivation.made_from, second_derivation.made_from)
+                and first_derivation.below_nullable == second_derivation.below_nullable
+                and first_derivation.declared is second_derivation.declared
+                and _same_objects(first_derivation.chosen, second_derivation.chosen)
+                and first_derivation.elsewhere == second_derivation.elsewhere
+                and _same_objects(first_derivation.here, second_derivation.here)
+            )
 
         def _changed(self, ref: str, definition: pydantic_core_schema.CoreSchema) -> bool:
             """
