@@ -9382,6 +9382,38 @@ def test_final20_r4_b1_chained_cache_hit_preserves_q3_rejection() -> None:
             b: Annotated[bool | int, _DelegateToPlainInt(), Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
 
 
+def test_final20_r4_empty_made_from_elsewhere_guard() -> None:
+    """Guard for NB1: an ``elsewhere`` cache hit with empty ``made_from`` must not skip ``_validates_union``."""
+    class _SeedBase:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref='f20_r4_m3_base')
+
+    class _CollideMetaKey:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: v,
+                core_schema.nullable_schema(core_schema.int_schema()),
+                ref='f20_r4_m3_base_Strict(strict=None)',
+            )
+
+    class _BMCollide(BaseModel):
+        seed: Annotated[int, _CollideMetaKey()]
+        x: Annotated[int, _SeedBase(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMCollide.model_validate({'seed': 1, 'x': None})
+
+    with pytest.raises(TypeError, match=r'_SMCollide\.x attaches the constraint'):
+        class _SMCollide(SQLModelBase):
+            seed: Annotated[int, _CollideMetaKey()]
+            x: Annotated[int, _SeedBase(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+
+
 
 
 
