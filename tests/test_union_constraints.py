@@ -9347,6 +9347,42 @@ def test_final20_r3_b1_chained_cache_hit_delegating_hook_not_false_positive() ->
     assert _SMChainedNullable.model_validate({'a': '1', 'b': '2'}).b == 2
 
 
+def test_final20_r4_b1_chained_cache_hit_preserves_q3_rejection() -> None:
+    """R4-B1: 2-level chained cache hit must not drop level-1 ``elsewhere``/``here`` Q3 origin via ``_made_of``."""
+    type _PlainInt = int
+
+    class _DelegateToPlainInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_PlainInt)
+
+    # Control: valid int 2-level and 3-level chains still pass
+    class _SMValidChain(SQLModelBase):
+        a: Annotated[_PlainInt, Strict(strict=None), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        b: Annotated[int, _DelegateToPlainInt(), Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    assert _SMValidChain.model_validate({'a': 1, 'b': 2}).b == 2
+
+    # Control: standalone bool | int 2-level chain is rejected (Q3)
+    with pytest.raises(TypeError, match=r'_SMQ3Alone\.b attaches the constraint'):
+        class _SMQ3Alone(SQLModelBase):
+            b: Annotated[bool | int, _DelegateToPlainInt(), Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # 1. Direct alias warms 2-level cache, then delegating hook on bool | int hits 2-level cache (Q3 FN)
+    with pytest.raises(TypeError, match=r'_SMQ3AliasWarm\.b attaches the constraint'):
+        class _SMQ3AliasWarm(SQLModelBase):
+            a: Annotated[_PlainInt, Strict(strict=None), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[bool | int, _DelegateToPlainInt(), Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # 2. Delegating hook on int warms 2-level cache, then delegating hook on bool | int hits 2-level cache (Q3 FN)
+    with pytest.raises(TypeError, match=r'_SMQ3HookWarm\.b attaches the constraint'):
+        class _SMQ3HookWarm(SQLModelBase):
+            a: Annotated[int, _DelegateToPlainInt(), Strict(strict=None), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[bool | int, _DelegateToPlainInt(), Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+
+
 
 
 
