@@ -7835,6 +7835,149 @@ def test_final17_r3_b3_validates_union_accumulates_chosen_down_wrappers() -> Non
     assert _SMOk(a='15', b='3').a == 15  # pyright: ignore[reportArgumentType]
 
 
+def test_final17_r4_b1_chosen_by_identity_does_not_mask_declared_alias_refs() -> None:
+    """``_validates_union`` excludes ``chosen`` by object identity only, not by reference name."""
+    type _N = int | None
+    type _Alias = _N
+
+    class _HIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _HPeekListAndWrap:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler.generate_schema(list[source])
+            return core_schema.no_info_after_validator_function(lambda v: v, handler(source), ref=self.ref)
+
+    class _HPeekNAndWrap:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler.generate_schema(_N)
+            return core_schema.no_info_after_validator_function(lambda v: v, handler(source), ref=self.ref)
+
+    # 1. Peeking list[N] must not mask handler(N) inside after(..., ref=...)
+    class _BMList(BaseModel):
+        a: Annotated[int, _HIntRef('f17-r4-b1-list'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[_N, _HPeekListAndWrap('f17-r4-b1-list')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMList(a=None, b=None)  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMList\.a attaches the constraint'):
+        class _SMList(SQLModelBase):
+            a: Annotated[int, _HIntRef('f17-r4-b1-list'), BeforeValidator(lambda v: v), Field(ge=10)]
+            b: Annotated[_N, _HPeekListAndWrap('f17-r4-b1-list')]
+
+    # 2. Peeking N while wrapping Alias (= N) must not mask N reached through Alias
+    class _BMAlias(BaseModel):
+        a: Annotated[int, _HIntRef('f17-r4-b1-alias'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[_Alias, _HPeekNAndWrap('f17-r4-b1-alias')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMAlias(a=None, b=None)  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMAlias\.a attaches the constraint'):
+        class _SMAlias(SQLModelBase):
+            a: Annotated[int, _HIntRef('f17-r4-b1-alias'), BeforeValidator(lambda v: v), Field(ge=10)]
+            b: Annotated[_Alias, _HPeekNAndWrap('f17-r4-b1-alias')]
+
+
+def test_final17_r4_b2_chained_cache_hit_observes_input_ref() -> None:
+    """A second-level cache hit observes its input ``definition-ref`` so it sees the ``elsewhere`` copy, not the creator's uncopied def."""
+    class _HTurnUnionIntoIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref=self.ref)
+
+    class _HIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _ToDef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler(source)
+
+    # 1. Three fields: b and c both hit r_Strict(strict=None), then c hits second-level cache r_Strict(strict=None)_Ge(ge=10)
+    class _BMFields(BaseModel):
+        a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r4-b2-f'), Strict(strict=None), _ToDef()]
+        b: Annotated[int, _HIntRef('f17-r4-b2-f'), Strict(strict=None), Field(ge=10), _ToDef()]
+        c: Annotated[int, _HIntRef('f17-r4-b2-f'), Strict(strict=None), Field(ge=10)]
+
+    assert _BMFields(a=1, b=15, c=16).c == 16
+
+    class _SMFields(SQLModelBase):
+        a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r4-b2-f'), Strict(strict=None), _ToDef()]
+        b: Annotated[int, _HIntRef('f17-r4-b2-f'), Strict(strict=None), Field(ge=10), _ToDef()]
+        c: Annotated[int, _HIntRef('f17-r4-b2-f'), Strict(strict=None), Field(ge=10)]
+
+    assert _SMFields(a=1, b=15, c=16).c == 16
+
+    # 2. Computed field and model serializer sharing the exact same ref (no ToDef needed on cf)
+    class _BMCs(BaseModel):
+        a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r4-b2-cs'), Strict(strict=None), _ToDef()]
+
+        @computed_field
+        @property
+        def cf(self) -> Annotated[int, _HIntRef('f17-r4-b2-cs'), Strict(strict=None), Field(ge=10)]:
+            return 15
+
+        @model_serializer
+        def ser(self) -> Annotated[int, _HIntRef('f17-r4-b2-cs'), Strict(strict=None), Field(ge=10)]:
+            return 16
+
+    assert _BMCs(a=1).cf == 15
+    assert _BMCs(a=1).model_dump() == 16
+
+    class _SMCs(SQLModelBase):
+        a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r4-b2-cs'), Strict(strict=None), _ToDef()]
+
+        @computed_field
+        @property
+        def cf(self) -> Annotated[int, _HIntRef('f17-r4-b2-cs'), Strict(strict=None), Field(ge=10)]:
+            return 15
+
+        @model_serializer
+        def ser(self) -> Annotated[int, _HIntRef('f17-r4-b2-cs'), Strict(strict=None), Field(ge=10)]:
+            return 16
+
+    assert _SMCs(a=1).cf == 15
+    assert _SMCs(a=1).model_dump() == 16
+
+    # 3. Control: creator a constraining before b/c hit cache is still rejected by Q3
+    with pytest.raises(TypeError, match=r'_SMCreatorStillBad\.a attaches the constraint'):
+        class _SMCreatorStillBad(SQLModelBase):
+            a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r4-b2-cc'), Strict(strict=None), _ToDef(), Field(ge=10)]
+            b: Annotated[int, _HIntRef('f17-r4-b2-cc'), Strict(strict=None), Field(ge=10), _ToDef()]
+            c: Annotated[int, _HIntRef('f17-r4-b2-cc'), Strict(strict=None), Field(ge=10)]
+
+
+
 
 
 
