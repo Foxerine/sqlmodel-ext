@@ -1011,6 +1011,8 @@ with warnings.catch_warnings():
             self._freezing: set[str] = set()
             """The references whose definition ``_frozen`` is copying, so that one handing the value on to itself ends."""
             self._sources: list[Any] = []
+            self._originals: dict[int, tuple[pydantic_core_schema.CoreSchema, pydantic_core_schema.CoreSchema]] = {}
+            """By copy of a schema with a ``ref`` (``_copied``): the copy, and the schema it is a copy of (``_original``)."""
             self._kept: dict[int, pydantic_core_schema.CoreSchema] = {}
             """
             By definition Pydantic returned from what it keeps for metadata applied to a ``ref``: the schema it was applied to there (``_apply_single_annotation``).
@@ -1418,7 +1420,15 @@ with warnings.catch_warnings():
                 if (here := self._kept.get(id(schema))) is not None:
                     derivation = derivation._replace(elsewhere=True, here=(here,))
                 self._derivations[id(copied)] = derivation._replace(schema=copied)
+            if schema.get('ref') is not None:
+                self._originals[id(copied)] = (copied, self._original(schema))
             return copied
+
+        def _original(self, schema: pydantic_core_schema.CoreSchema) -> pydantic_core_schema.CoreSchema:
+            """The schema ``schema`` is a copy of (``_copied``, copies of copies followed), or ``schema`` itself."""
+            if (entry := self._originals.get(id(schema))) is not None and entry[0] is schema:
+                return entry[1]
+            return schema
 
         def _meaning(self, reference: pydantic_core_schema.DefinitionReferenceSchema) -> _Meaning | None:
             """The recorded ``_Meaning`` of ``reference``, unless it has been pointed elsewhere in place since."""
@@ -1491,18 +1501,23 @@ with warnings.catch_warnings():
 
             For a reference, its ``ref`` and the definition where it was first
             used here (``_Meaning.made``); for the definition under a ``ref``
-            itself, that ``ref`` and the definition. ``None`` for any other
-            schema, and for one replaced or changed in place since (``_replaced``,
-            ``_changed``).
+            itself, or a copy of it recorded here (``_copied``), that ``ref``
+            and the definition. ``None`` for any other schema, and for one
+            replaced or changed in place since (``_replaced``, ``_changed``).
             """
             if schema['type'] == 'definition-ref':
                 meaning = self._meaning(schema)
                 if meaning is None or self._replaced(schema, frozenset()):
                     return None
                 return schema['schema_ref'], meaning.made
-            if (ref := schema.get('ref')) is None or self.defs.get_schema_from_ref(ref) is not schema or self._changed(ref, schema):
+            definition = self._original(schema)
+            if (
+                (ref := definition.get('ref')) is None
+                or self.defs.get_schema_from_ref(ref) is not definition
+                or self._changed(ref, definition)
+            ):
                 return None
-            return ref, schema
+            return ref, definition
 
         def _made_alike(self, first: pydantic_core_schema.CoreSchema, second: pydantic_core_schema.CoreSchema) -> bool:
             """
@@ -1510,7 +1525,8 @@ with warnings.catch_warnings():
 
             The same: copies of one ``_Derivation`` (``_copied``), its schemas
             the same objects; schemas equal in value may stand for different
-            things, as what made them is recorded by identity.
+            things, as what made them is recorded by identity. Where a copy is
+            used (``elsewhere``, ``here``) is not how it was made.
             """
             first_derivation = self._derivations.get(id(first))
             second_derivation = self._derivations.get(id(second))
@@ -1523,8 +1539,6 @@ with warnings.catch_warnings():
                 and first_derivation.below_nullable == second_derivation.below_nullable
                 and first_derivation.declared is second_derivation.declared
                 and _same_objects(first_derivation.chosen, second_derivation.chosen)
-                and first_derivation.elsewhere == second_derivation.elsewhere
-                and _same_objects(first_derivation.here, second_derivation.here)
             )
 
         def _changed(self, ref: str, definition: pydantic_core_schema.CoreSchema) -> bool:
@@ -1717,10 +1731,14 @@ with warnings.catch_warnings():
                     return any(
                         self._stands_for_union(here, followed, non_null=made_non_null) for here in derivation.here
                     ) or (
-                        not all(
-                            self._same_definition(source, here)
-                            for source in derivation.made_from
-                            for here in derivation.here
+                        not (
+                            derivation.made_from
+                            and derivation.here
+                            and all(
+                                self._same_definition(source, here)
+                                for source in derivation.made_from
+                                for here in derivation.here
+                            )
                         )
                         and self._validates_union(schema, followed, non_null=non_null)
                     )
