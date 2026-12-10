@@ -936,9 +936,9 @@ with warnings.catch_warnings():
             self._probes: dict[int, tuple[Self, pydantic_core_schema.CoreSchema] | None] = {}
             """``_probed`` results by the hook's ``_Declared``."""
             self._declared_unions: dict[tuple[int, bool], bool] = {}
+            """``_generates_union`` results by the derivation's schema (and ``non_null``), so that each is generated once."""
             self._none_kept: dict[tuple[int, frozenset[str], int | None], bool] = {}
             """``_keeps_none`` answers, asked only once every place is generated."""
-            """``_generates_union`` results by the derivation's schema, so that each is generated once."""
             self._probing: bool = False
             """Set on the generator ``_generates_union`` makes, which does not probe in turn."""
             self._probe_parent_namespace: MappingNamespace | None = None
