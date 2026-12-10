@@ -7681,6 +7681,161 @@ def test_final17_r2_b3_kept_cache_elsewhere_does_not_pollute_clean_field() -> No
             b: Annotated[int, _HIntRef('f17-r2-b3-cc'), Strict(strict=None)]
 
 
+def test_final17_r3_b1_keeps_none_through_black_box_hook_and_controls() -> None:
+    """``_keeps_none`` sees ``None`` from another hook's black box (``PlainValidator`` on ``T | None``), without breaking non-``None`` stacks."""
+    class _HNullableAfter:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.no_info_after_validator_function(lambda v: v, handler(source)),
+            )
+
+    class _HNonNullBefore:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s: Any = handler(source)
+            return core_schema.nullable_schema(
+                core_schema.no_info_before_validator_function(lambda v: v, s['schema']),
+            )
+
+    # 1. PlainValidator on int | None wrapped in nullable(after(...)) -> BaseModel raises bare TypeError on 'null'
+    class _BMPlainNull(BaseModel):
+        x: Annotated[int | None, PlainValidator(lambda v: None if v == 'null' else v), _HNullableAfter(), Field(ge=10)]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMPlainNull(x='null')  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMPlainNull\.x attaches the constraint'):
+        class _SMPlainNull(SQLModelBase):
+            x: Annotated[int | None, PlainValidator(lambda v: None if v == 'null' else v), _HNullableAfter(), Field(ge=10)]
+
+    # 2. Control: PlainValidator on int (not nullable) wrapped in nullable(after(...)) -> allowed
+    class _SMPlainIntOk(SQLModelBase):
+        x: Annotated[int, PlainValidator(lambda v: int(v)), _HNullableAfter(), Field(ge=10)]
+
+    assert _SMPlainIntOk(x=15).x == 15
+
+    # 3. Control: two stacked non-None hooks on int | None -> allowed
+    class _SMTwoNonNullOk(SQLModelBase):
+        x: Annotated[int | None, _HNonNullBefore(), _HNonNullBefore(), Field(ge=10)]
+
+    assert _SMTwoNonNullOk(x=15).x == 15
+    assert _SMTwoNonNullOk(x=None).x is None
+
+
+def test_final17_r3_b2_kept_cache_here_enforces_q3_and_clears_between_places() -> None:
+    """``_kept`` records ``here`` for the current place (enforcing Q3) and clears across places (``_place``)."""
+    class _HTurnUnionIntoIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.int_schema(ref=self.ref)
+
+    class _HIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _ToDef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler(source)
+
+    # 1. Field b declaring union + hitting cache from Field a is still rejected by Q3 (via ``here``)
+    with pytest.raises(TypeError, match=r'_SMCacheQ3\.b attaches the constraint'):
+        class _SMCacheQ3(SQLModelBase):
+            a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r3-b2-q3'), Strict(strict=None), _ToDef()]
+            b: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r3-b2-q3'), Strict(strict=None), Field(ge=10)]
+
+    # 2. Computed field and model serializer hitting cache from Field a: clean int allowed, union rejected
+    class _SMCrossPlaceOk(SQLModelBase):
+        a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r3-b2-cp1'), Strict(strict=None), _ToDef()]
+        a2: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r3-b2-cp2'), Strict(strict=None), _ToDef()]
+
+        @computed_field
+        @property
+        def cf(self) -> Annotated[int, _HIntRef('f17-r3-b2-cp1'), Strict(strict=None), Field(ge=10)]:
+            return 15
+
+        @model_serializer
+        def ser(self) -> Annotated[int, _HIntRef('f17-r3-b2-cp2'), Strict(strict=None), Field(ge=10)]:
+            return 15
+
+    assert _SMCrossPlaceOk(a=1, a2=1).cf == 15
+    assert _SMCrossPlaceOk(a=1, a2=1).model_dump() == 15
+
+    with pytest.raises(TypeError, match=r'_SMCfBad\.cf attaches the constraint'):
+        class _SMCfBad(SQLModelBase):
+            a: Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r3-b2-cfb'), Strict(strict=None), _ToDef()]
+
+            @computed_field
+            @property
+            def cf(self) -> Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r3-b2-cfb'), Strict(strict=None), Field(ge=10)]:
+                return 15
+
+    # 3. Same field tuple: earlier element hits cache without constraint, later clean element hits cache with constraint
+    class _SMSameFieldOk(SQLModelBase):
+        x: tuple[
+            Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r3-b2-sf'), Strict(strict=None), _ToDef()],
+            Annotated[bool | int, _HTurnUnionIntoIntRef('f17-r3-b2-sf'), Strict(strict=None)],
+            Annotated[int, _HIntRef('f17-r3-b2-sf'), Strict(strict=None), Field(ge=10)],
+        ]
+
+    assert _SMSameFieldOk(x=(1, 2, 15)).x == (1, 2, 15)
+
+
+def test_final17_r3_b3_validates_union_accumulates_chosen_down_wrappers() -> None:
+    """``_validates_union`` carries ``chosen`` through intermediate wrappers (e.g. ``before`` inside ``after``)."""
+    class _HIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _HParseBeforeChosen:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: int(v),
+                core_schema.no_info_before_validator_function(
+                    lambda v: v,
+                    handler.generate_schema(str | int),
+                ),
+                ref=self.ref,
+            )
+
+    class _BMOk(BaseModel):
+        a: Annotated[int, _HIntRef('f17-r3-b3-ok'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[int, _HParseBeforeChosen('f17-r3-b3-ok')]
+
+    assert _BMOk(a='15', b='3').a == 15  # pyright: ignore[reportArgumentType]
+
+    class _SMOk(SQLModelBase):
+        a: Annotated[int, _HIntRef('f17-r3-b3-ok'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[int, _HParseBeforeChosen('f17-r3-b3-ok')]
+
+    assert _SMOk(a='15', b='3').a == 15  # pyright: ignore[reportArgumentType]
+
+
+
 
 
 
