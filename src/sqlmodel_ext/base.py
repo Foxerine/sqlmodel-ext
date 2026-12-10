@@ -519,6 +519,22 @@ if _missing_methods := [name for name in _GENERATE_SCHEMA_METHODS if not callabl
         + "which this pydantic version does not have; install a sqlmodel-ext release that supports it."
     )
 
+_MODEL_GUARDS: typing.Final = ('get_definition_ref_schema', 'get_schema_or_ref')
+"""
+The context Pydantic's ``_model_schema`` generates a model inside, on the generator's definitions (newer, older Pydantic).
+
+Inside it a reference to the model itself is a reference to its definition
+(``_ConstraintRecorder._inside``).
+"""
+
+if not any(
+    callable(getattr(type(GenerateSchema(ConfigWrapper({}, check=False)).defs), name, None)) for name in _MODEL_GUARDS
+):
+    raise ImportError(
+        f"sqlmodel-ext uses one of pydantic's GenerateSchema.defs.{', .'.join(_MODEL_GUARDS)}, "
+        + "which this pydantic version does not have; install a sqlmodel-ext release that supports it."
+    )
+
 
 _VALUE_WRAPPER_TYPES: typing.Final = frozenset({
     'nullable', 'missing-sentinel', 'default', 'custom-error', 'json', 'definitions',
@@ -616,6 +632,15 @@ def _result_schema(schema: pydantic_core_schema.CoreSchema) -> pydantic_core_sch
     if schema['type'] == 'chain':
         return schema['steps'][-1] if schema['steps'] else None
     return None
+
+
+def _carried_reference(schema: pydantic_core_schema.CoreSchema) -> str | None:
+    """The reference ``schema`` carries: its ``ref``, or the one it refers to, inside the ``definitions`` around it."""
+    if schema['type'] == 'definitions':
+        return _carried_reference(schema['schema'])
+    if schema['type'] == 'definition-ref':
+        return schema['schema_ref']
+    return schema.get('ref')
 
 
 class _Node(NamedTuple):
@@ -919,35 +944,30 @@ with warnings.catch_warnings():
             """
             decorators = model.__pydantic_decorators__
             serializers = list(decorators.model_serializers.values())
-            # Each place and the first of the recorder's applications that are its.
-            starts: dict[str, int] = {}
+            # Each place in the order generated: where it is reported (fields, computed fields, extra fields, model
+            # serializer), its name (a model serializer may have a field's), its first application.
+            places: list[tuple[int, str, int]] = []
             with cls._for_model(model, parent_namespace) as recorder:
                 if model.model_config.get('extra') == 'allow':
-                    starts['__pydantic_extra__'] = len(recorder._applications)
+                    places.append((2, '__pydantic_extra__', len(recorder._applications)))
                     recorder._generate_extras_schemas(model)
                 for name, field_info in model.model_fields.items():
-                    starts[name] = len(recorder._applications)
+                    places.append((0, name, len(recorder._applications)))
                     _ = recorder._common_field_schema(name, field_info, decorators)
                 for name, decorator in decorators.computed_fields.items():
-                    starts[name] = len(recorder._applications)
+                    places.append((1, name, len(recorder._applications)))
                     _ = recorder._computed_field_schema(dataclasses.replace(decorator), decorators.field_serializers)
                 if serializers:
-                    starts[serializers[-1].cls_var_name] = len(recorder._applications)
+                    places.append((3, serializers[-1].cls_var_name, len(recorder._applications)))
                     # Pydantic applies the last one to the model schema; a stand-in takes the ``serialization`` it sets.
                     _ = recorder._apply_model_serializers(pydantic_core_schema.any_schema(), serializers)
-                ends = [*list(starts.values())[1:], len(recorder._applications)]
-                found = {
-                    name: recorder._constrained_unions(recorder._applications[start:end])
-                    for (name, start), end in zip(starts.items(), ends)
-                }
-            reported = [
-                *model.model_fields,
-                *decorators.computed_fields,
-                *(['__pydantic_extra__'] if '__pydantic_extra__' in found else []),
-                *([serializers[-1].cls_var_name] if serializers else []),
-            ]
-            for name in reported:
-                yield name, found[name]
+                ends = [*(start for _, _, start in places[1:]), len(recorder._applications)]
+                found = [
+                    (reported, name, recorder._constrained_unions(recorder._applications[start:end]))
+                    for (reported, name, start), end in zip(places, ends)
+                ]
+            for _, name, unions in sorted(found, key=lambda place: place[0]):  # stable: as generated within each
+                yield name, unions
 
         @classmethod
         @contextlib.contextmanager
@@ -965,8 +985,29 @@ with warnings.catch_warnings():
             )
             # What Pydantic adds to the locals of every type pushed above the model (the first type on its stack).
             recorder._probe_parent_namespace = {**parent_namespace, model.__name__: model}
-            with recorder._ns_resolver.push(model), recorder.model_type_stack.push(model):
+            with recorder._inside(model), recorder._ns_resolver.push(model), recorder.model_type_stack.push(model):
                 yield recorder
+
+        @contextlib.contextmanager
+        def _inside(self, model: type[BaseModel]) -> Generator[None]:
+            """
+            Inside ``model`` on the definitions, as ``_model_schema`` generates it (``_MODEL_GUARDS``).
+
+            A reference to the model itself (``list['M']``) is then a
+            reference to its definition. Outside, Pydantic takes the schema the
+            model was built with and adds its definitions -- the final ones,
+            which a later field's schema given the same ``ref`` as an earlier
+            field's had replaced -- before the fields after it are generated.
+            The model's reference is the one its built schema carries.
+            """
+            if (guard := getattr(self.defs, 'get_definition_ref_schema', None)) is None:
+                with getattr(self.defs, 'get_schema_or_ref')(model):
+                    yield
+                return
+            if (ref := _carried_reference(model.__pydantic_core_schema__)) is None:
+                raise RuntimeError(f"{model.__name__}'s schema has no reference: Pydantic gives a model's schema one")
+            with guard(ref=ref):
+                yield
 
         def _generate_extras_schemas(self, model: type[BaseModel]) -> None:
             """Generate the schemas of the keys and values of ``model``'s extra fields as the installed Pydantic's ``_model_schema`` does."""
