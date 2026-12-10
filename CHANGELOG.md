@@ -44,7 +44,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   union -- nested positions (`list[Annotated[bool | int, Field(ge=1)]]`), type aliases
   (generic ones with their arguments substituted), type variables, `Final[...]` -- and only
   there: positions Pydantic generates no schema for (`Callable[..., X]`, the arguments of an
-  opaque type) are not checked. See "Constraints on a union" in the `SQLModelBase` reference.
+  opaque type) are not checked. Not covered: a custom `__get_pydantic_core_schema__` that
+  gives its schema a fixed `ref` used in more than one place of a model, or changes a schema
+  it obtained in place. See "Constraints on a union" in the `SQLModelBase` reference.
 
 ### Fixed
 

@@ -100,6 +100,13 @@ Since 0.5.0, using `all_fields_optional` raises `TypeError` at class creation. U
 
 In the rejected `T | None` cases a `None` value would otherwise fail at runtime with a bare `TypeError`. The check follows Pydantic's own schema generation: a constraint is rejected wherever Pydantic applies it to a union -- nested positions (`list[Annotated[bool | int, Field(ge=1)]]`), type aliases (generic ones with their arguments substituted), type variables, `Final[...]` -- and only there. Positions Pydantic generates no schema for (`Callable[..., X]`, the arguments of an opaque type) are not checked: nothing is applied there. Besides fields, the return type of a `@computed_field` (and of the field serializers of it), the keys and values of extra fields (`extra='allow'` with a `__pydantic_extra__` annotation) and the return type of a `@model_serializer` are checked; extra fields are reported as `__pydantic_extra__`, a model serializer by its name. A `TypedDict`, dataclass or `NamedTuple` used in a field, and a plain `BaseModel` not yet built, are generated as part of the field, so their constraints are checked and reported on that field; a built plain `BaseModel` is not checked. A validator does not exempt a constraint: one behind a validator that turns the union into one type is still rejected — declare that type instead of the union.
 
+**Not covered**: the check gives no guarantee -- it may miss a constraint on a union, or reject a field wrongly -- where a custom `__get_pydantic_core_schema__` does either of these:
+
+- it gives the schema it returns a fixed `ref` used in more than one place of a model, so that a later one replaces the definition an earlier one refers to;
+- it changes in place a schema it obtained, or a shared definition it resolved.
+
+In Pydantic a `ref` identifies one schema: give different schemas different `ref`s, and return a new schema rather than changing the one obtained. Where the check misses a constraint, the behavior is the one without the check.
+
 **Inheritance patterns**:
 
 - `class XxxBase(SQLModelBase)` — pure data model (no table), used for API input/output

@@ -893,6 +893,16 @@ with warnings.catch_warnings():
         Pydantic's own warnings for the field (unsupported ``Field()``
         arguments) are not repeated: it has emitted them when it generated the
         field.
+
+        Not covered (a known boundary, documented in "Constraints on a union"):
+        a hook that gives its schema a fixed ``ref`` used in more than one place
+        of a model, or changes in place a schema it obtained or a definition it
+        resolved -- and how either meets the definitions Pydantic keeps for
+        metadata applied to a ``ref`` (``<ref>_<repr(metadata)>``). A ``ref``
+        identifies one schema to Pydantic. The handling of these above
+        (``_Meaning``, ``_validates_union``, ``_Derivation.elsewhere``, ...)
+        covers the cases met so far; others may be missed or rejected wrongly,
+        and a missed one behaves as without the check.
         """
 
         def __init__(
