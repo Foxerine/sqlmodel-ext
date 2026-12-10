@@ -9146,6 +9146,124 @@ def test_final20_supplemental_ordinary_guards() -> None:
             x: Annotated[Json[int | None], Field(ge=1)]
 
 
+def test_final20_r2_b1_delegating_hook_cache_hit_not_false_positive() -> None:
+    """R2-B1: ordinary delegating hook hitting unreplaced alias metadata cache must not FP via ``_validates_union``."""
+    class _LaxInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.lax_or_strict_schema(
+                lax_schema=handler.generate_schema(Annotated[int | str, AfterValidator(int)]),
+                strict_schema=handler(source),
+            )
+
+    type _LaxIntAlias = Annotated[int, _LaxInt()]
+
+    class _DelegateToLaxInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_LaxIntAlias)
+
+    class _CoerceNoneToZero:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: 0 if v is None else v,
+                core_schema.nullable_schema(handler(source)),
+            )
+
+    type _ZeroIfNone = Annotated[int, _CoerceNoneToZero()]
+
+    class _DelegateToZeroIfNone:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_ZeroIfNone)
+
+    item_lax = Annotated[int, _DelegateToLaxInt(), Strict(True), Field(ge=1)]
+    item_zero = Annotated[int, _DelegateToZeroIfNone(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # Controls: BaseModel and single-field SQLModelBase both pass
+    class _BMControls(BaseModel):
+        a: item_lax  # pyright: ignore[reportInvalidTypeForm]
+        b: item_lax  # pyright: ignore[reportInvalidTypeForm]
+        pair_lax: tuple[item_lax, item_lax]  # pyright: ignore[reportInvalidTypeForm]
+        pair_zero: tuple[item_zero, item_zero]  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _BMControls.model_validate({'a': 2, 'b': 3, 'pair_lax': (4, 5), 'pair_zero': (6, 7)}).b == 3
+
+    class _SMSingleLax(SQLModelBase):
+        x: item_lax  # pyright: ignore[reportInvalidTypeForm]
+
+    class _SMSingleZero(SQLModelBase):
+        x: item_zero  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMSingleLax.model_validate({'x': 2}).x == 2
+    assert _SMSingleZero.model_validate({'x': 2}).x == 2
+
+    # Q3 control: declared union delegating to the same alias must still be rejected after warmup
+    with pytest.raises(TypeError, match=r'_SMQ3Control\.b attaches the constraint'):
+        class _SMQ3Control(SQLModelBase):
+            a: Annotated[_LaxIntAlias, Strict(True)]
+            b: Annotated[bool | int, _DelegateToLaxInt(), Strict(True), Field(ge=1)]
+
+    # 1. Same-field tuple using the identical delegating alias twice (direct regression from 09fa082 identity check)
+    class _SMTupleLax(SQLModelBase):
+        pair: tuple[item_lax, item_lax]  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMTupleLax.model_validate({'pair': (2, 3)}).pair == (2, 3)
+
+    class _SMTupleZero(SQLModelBase):
+        pair: tuple[item_zero, item_zero]  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMTupleZero.model_validate({'pair': (2, 3)}).pair == (2, 3)
+
+    # 2. Two fields using the same delegating alias, and direct alias warming cache before delegating hook
+    class _SMTwoFieldsLax(SQLModelBase):
+        a: item_lax  # pyright: ignore[reportInvalidTypeForm]
+        b: item_lax  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMTwoFieldsLax.model_validate({'a': 2, 'b': 3}).b == 3
+
+    class _SMAliasThenHook(SQLModelBase):
+        a: Annotated[_LaxIntAlias, Strict(True)]
+        b: item_lax  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMAliasThenHook.model_validate({'a': 2, 'b': 3}).b == 3
+
+
+def test_final20_r2_all_stored_cleanup_after_discriminator() -> None:
+    """``all_stored`` must remove unpacked defs after discriminator application so parent still regenerates aliases."""
+    type _SharedOpt = Annotated[int | None, AfterValidator(lambda v: v)]
+
+    class _Cat(BaseModel):
+        kind: Literal['cat']
+        val: _SharedOpt = None
+        friend: '_Cat | None' = None
+
+    class _Dog(BaseModel):
+        kind: Literal['dog']
+        friend: '_Dog | None' = None
+
+    _ = _Cat.model_rebuild()
+    _ = _Dog.model_rebuild()
+
+    class _BMParent(BaseModel):
+        pet: Annotated[_Cat | _Dog, Field(discriminator='kind')]
+        x: Annotated[_SharedOpt, Field(ge=1)]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMParent(pet=_Cat(kind='cat'), x=None)
+
+    with pytest.raises(TypeError, match=r'_SMParent\.x attaches the constraint'):
+        class _SMParent(SQLModelBase):
+            pet: Annotated[_Cat | _Dog, Field(discriminator='kind')]
+            x: Annotated[_SharedOpt, Field(ge=1)]
+
+
+
 
 
 
