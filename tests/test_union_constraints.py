@@ -6791,6 +6791,235 @@ def test_final16_supplemental_guards() -> None:
             x: Annotated[int, WrapSerializer(lambda v, h: h(v), return_type=Annotated[bool | int, Field(ge=1)])]
 
 
+def test_final16_r2_b1_self_ref_does_not_pollute_shared_defs() -> None:
+    """R2-B1: self-referencing model must not unpack its already-built core schema into recorder.defs."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    class _UseRefOnly:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.definition_reference_schema(self._ref)
+
+    # R2-B1a (FP): z defines int ref, self-ref field precedes a (which copies int), b replaces with union after a
+    class _BMSrFp(BaseModel):
+        z: Annotated[int, _MakeIntRef('f16-r2-b1a')]
+        children: list['_BMSrFp'] = []
+        a: Annotated[int, _UseRefOnly('f16-r2-b1a'), Field(ge=1)]
+        b: Annotated[int, _MakeUnionRef('f16-r2-b1a')]
+
+    assert _BMSrFp.model_validate({'z': 1, 'a': 5, 'b': 'xyz'}).a == 5
+    with pytest.raises(ValidationError):
+        _ = _BMSrFp.model_validate({'z': 1, 'a': 'abc', 'b': 'xyz'})
+
+    class _SMSrFp(SQLModelBase):
+        z: Annotated[int, _MakeIntRef('f16-r2-b1a')]
+        children: list['_SMSrFp'] = []
+        a: Annotated[int, _UseRefOnly('f16-r2-b1a'), Field(ge=1)]
+        b: Annotated[int, _MakeUnionRef('f16-r2-b1a')]
+
+    assert _SMSrFp.model_validate({'z': 1, 'a': 5, 'b': 'xyz'}).a == 5
+
+    # R2-B1b (FN): z defines union ref, self-ref field precedes a (which copies union), b replaces with int after a
+    class _BMSrFn(BaseModel):
+        z: Annotated[int, _MakeUnionRef('f16-r2-b1b')]
+        children: list['_BMSrFn'] = []
+        a: Annotated[int, _UseRefOnly('f16-r2-b1b'), Field(ge=1)]
+        b: Annotated[int, _MakeIntRef('f16-r2-b1b')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMSrFn.model_validate({'z': 'xyz', 'a': 'abc', 'b': 1})
+
+    with pytest.raises(TypeError, match=r'_SMSrFn\.a attaches the constraint'):
+        class _SMSrFn(SQLModelBase):
+            z: Annotated[int, _MakeUnionRef('f16-r2-b1b')]
+            children: list['_SMSrFn'] = []
+            a: Annotated[int, _UseRefOnly('f16-r2-b1b'), Field(ge=1)]
+            b: Annotated[int, _MakeIntRef('f16-r2-b1b')]
+
+
+def test_final16_r2_b2_model_serializer_sharing_field_name_does_not_corrupt_slices() -> None:
+    """R2-B2: starts dict keyed by name must not collide when a @model_serializer shares a field's name."""
+    # R2-B2a: field x has a union constraint, @model_serializer is also named x -> must still reject field x
+    with pytest.raises(TypeError, match=r'_SMDrop\.x attaches the constraint'):
+        class _SMDrop(SQLModelBase):
+            x: Annotated[bool | int, Field(ge=10)]
+            y: int = 2
+
+            @model_serializer
+            def x(self) -> int:
+                return 1
+
+    # R2-B2b: @model_serializer named x has a union constraint -> must report x, not unrelated field y
+    with pytest.raises(TypeError, match=r'_SMWrongAttr\.x attaches the constraint'):
+        class _SMWrongAttr(SQLModelBase):
+            x: int
+            y: int = 2
+
+            @model_serializer
+            def x(self) -> Annotated[bool | int, Field(ge=10)]:
+                return 1
+
+
+def test_final16_r2_supplemental_guards() -> None:
+    """R2 supplemental guards: cross-section defs, multi-child B2, inherited cross-field ref, report order."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    # 1. Cross-section: computed_field / model_serializer / field overwriting earlier ref
+    with pytest.raises(TypeError, match=r'_SMFieldComp\.a attaches the constraint'):
+        class _SMFieldComp(SQLModelBase):
+            a: Annotated[int, _MakeIntRef('f16-r2-fc'), BeforeValidator(lambda v: v), Field(ge=1)]
+
+            @computed_field
+            @property
+            def c(self) -> Annotated[int, _MakeUnionRef('f16-r2-fc')]:
+                return 1
+
+    with pytest.raises(TypeError, match=r'_SMFieldSer\.a attaches the constraint'):
+        class _SMFieldSer(SQLModelBase):
+            a: Annotated[int, _MakeIntRef('f16-r2-fs'), BeforeValidator(lambda v: v), Field(ge=1)]
+
+            @model_serializer
+            def ser(self) -> Annotated[int, _MakeUnionRef('f16-r2-fs')]:
+                return 1
+
+    with pytest.raises(TypeError, match=r'_SMExtraField\.__pydantic_extra__ attaches the constraint'):
+        class _SMExtraField(SQLModelBase):
+            model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(extra='allow')
+            __pydantic_extra__: dict[str, Annotated[int, _MakeIntRef('f16-r2-ef'), BeforeValidator(lambda v: v), Field(ge=1)]]
+            a: Annotated[int, _MakeUnionRef('f16-r2-ef')]
+
+    # 2. Inherited field + child cross-field ref overwrite
+    class _BaseRef(SQLModelBase):
+        a: Annotated[int, _MakeIntRef('f16-r2-inh'), BeforeValidator(lambda v: v), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_ChildRef\.a attaches the constraint'):
+        class _ChildRef(_BaseRef):
+            b: Annotated[int, _MakeUnionRef('f16-r2-inh')]
+
+    # 3. B2 multi-child value chains: json-or-python and chain branch mutated in place
+    class _WrapJopNullable:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.json_or_python_schema(json_schema=core_schema.int_schema(), python_schema=handler(source)),
+            )
+
+    class _MutateJopPython:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            schema: Any = handler(source)
+            schema['schema']['python_schema'].clear()
+            schema['schema']['python_schema'].update(core_schema.int_schema())
+            return schema
+
+    with pytest.raises(TypeError, match=r'_SMJopMut\.x attaches the constraint'):
+        class _SMJopMut(SQLModelBase):
+            x: Annotated[int | None, _WrapJopNullable(), _MutateJopPython(), Field(ge=1)]
+
+    class _ChainUnionCls:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.chain_schema([
+                core_schema.int_schema(),
+                core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()]),
+            ])
+
+    class _MutateChainStep:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            schema: Any = handler(source)
+            schema['steps'][1].clear()
+            schema['steps'][1].update(core_schema.int_schema())
+            return schema
+
+    with pytest.raises(TypeError, match=r'_SMChainMut\.x attaches the constraint'):
+        class _SMChainMut(SQLModelBase):
+            x: Annotated[_ChainUnionCls, _MutateChainStep(), Field(ge=1)]
+
+    # 4. Reporting order: fields -> computed_fields -> __pydantic_extra__ -> model_serializer
+    with pytest.raises(TypeError, match=r'_SMOrd1\.a attaches the constraint'):
+        class _SMOrd1(SQLModelBase):
+            model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(extra='allow')
+            __pydantic_extra__: dict[str, Annotated[bool | int, Field(ge=1)]]
+            a: Annotated[bool | int, Field(ge=1)]
+
+            @computed_field
+            @property
+            def c(self) -> Annotated[bool | int, Field(ge=1)]:
+                return 1
+
+            @model_serializer
+            def s(self) -> Annotated[bool | int, Field(ge=1)]:
+                return 1
+
+    with pytest.raises(TypeError, match=r'_SMOrd2\.c attaches the constraint'):
+        class _SMOrd2(SQLModelBase):
+            model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(extra='allow')
+            __pydantic_extra__: dict[str, Annotated[bool | int, Field(ge=1)]]
+            a: int = 1
+
+            @computed_field
+            @property
+            def c(self) -> Annotated[bool | int, Field(ge=1)]:
+                return 1
+
+            @model_serializer
+            def s(self) -> Annotated[bool | int, Field(ge=1)]:
+                return 1
+
+    with pytest.raises(TypeError, match=r'_SMOrd3\.__pydantic_extra__ attaches the constraint'):
+        class _SMOrd3(SQLModelBase):
+            model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(extra='allow')
+            __pydantic_extra__: dict[str, Annotated[bool | int, Field(ge=1)]]
+            a: int = 1
+
+            @model_serializer
+            def s(self) -> Annotated[bool | int, Field(ge=1)]:
+                return 1
+
+
+
 
 
 
