@@ -103,7 +103,7 @@ In the rejected `T | None` cases a `None` value would otherwise fail at runtime 
 **Not covered**: the check gives no guarantee -- it may miss a constraint on a union, or reject a field wrongly -- where a custom `__get_pydantic_core_schema__` does either of these:
 
 - it gives the schema it returns a fixed `ref` used in more than one place of a model, so that a later one replaces the definition an earlier one refers to;
-- it changes in place a schema it obtained, or a shared definition it resolved.
+- it changes in place how a schema it obtained validates (replacing an inner schema, its type, the reference it points to), or a shared definition it resolved. Changing only keys that do not affect validation, such as `serialization` or `metadata` (as serializers do), is not one of these.
 
 In Pydantic a `ref` identifies one schema: give different schemas different `ref`s, and return a new schema rather than changing the one obtained. Where the check misses a constraint, the behavior is the one without the check.
 

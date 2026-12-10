@@ -102,7 +102,7 @@ def validate_list(cls, items: Sequence[Any]) -> list[Self]
 **不保证的写法**：自定义的 `__get_pydantic_core_schema__` 若有下面两种做法，这项检查的结果不作保证，可能漏报，也可能误报：
 
 - 给返回的 schema 写死一个 `ref`，并在同一个模型里多处使用；后一处会替换前一处引用的定义。
-- 原地修改它拿到的 schema 或解析出的共享定义。
+- 原地改写它拿到的 schema 中决定校验的部分（换掉内层 schema、改类型、改指向的引用），或原地改写解析出的共享定义。只改 `serialization`、`metadata` 这类不影响校验的键（序列化器常这样做）不在此列。
 
 `ref` 在 Pydantic 里是 schema 的唯一标识：请给不同的 schema 不同的 `ref`，并返回新的 schema，而不是改写拿到的那份。漏报时，行为与不做这项检查时相同。
 
