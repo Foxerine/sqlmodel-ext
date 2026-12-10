@@ -1473,19 +1473,27 @@ with warnings.catch_warnings():
             """
             if first is second:
                 return True
-            if not self._same_definition(first, second):
+            # Copies used in different places (``elsewhere``, ``here``) are not the same input: what is attached to
+            # here is judged through ``here``.
+            if not self._same_definition(first, second, same_place=True):
                 return False
             if first['type'] == 'definition-ref' and second['type'] == 'definition-ref':
-                return self._made_alike(first, second)
+                return self._made_alike(first, second, same_place=True)
             return not any(
                 (derivation := self._derivations.get(id(reference))) is not None and derivation.schema is reference
                 for reference in (first, second)
                 if reference['type'] == 'definition-ref'
             )
 
-        def _same_definition(self, first: pydantic_core_schema.CoreSchema, second: pydantic_core_schema.CoreSchema) -> bool:
+        def _same_definition(
+                self,
+                first: pydantic_core_schema.CoreSchema,
+                second: pydantic_core_schema.CoreSchema,
+                *,
+                same_place: bool,
+        ) -> bool:
             """
-            Whether two schemas stand for the same definition (``_definition_made``), made alike where each was first used.
+            Whether two schemas stand for the same definition (``_definition_made``), made alike where each was first used (``_made_alike``, ``same_place`` passed on).
 
             The same alias in two places, not a definition one hook gave a fixed
             ``ref`` and another refers to by name. How each reference was made
@@ -1493,7 +1501,9 @@ with warnings.catch_warnings():
             """
             if (first_made := self._definition_made(first)) is None or (second_made := self._definition_made(second)) is None:
                 return False
-            return first_made[0] == second_made[0] and self._made_alike(first_made[1], second_made[1])
+            return first_made[0] == second_made[0] and self._made_alike(
+                first_made[1], second_made[1], same_place=same_place,
+            )
 
         def _definition_made(self, schema: pydantic_core_schema.CoreSchema) -> tuple[str, pydantic_core_schema.CoreSchema] | None:
             """
@@ -1519,14 +1529,23 @@ with warnings.catch_warnings():
                 return None
             return ref, definition
 
-        def _made_alike(self, first: pydantic_core_schema.CoreSchema, second: pydantic_core_schema.CoreSchema) -> bool:
+        def _made_alike(
+                self,
+                first: pydantic_core_schema.CoreSchema,
+                second: pydantic_core_schema.CoreSchema,
+                *,
+                same_place: bool,
+        ) -> bool:
             """
             Whether two schemas -- two references, two copies of a definition (``_Meaning.made``) -- were made alike: neither by a hook, or both by the same.
 
             The same: copies of one ``_Derivation`` (``_copied``), its schemas
             the same objects; schemas equal in value may stand for different
-            things, as what made them is recorded by identity. Where a copy is
-            used (``elsewhere``, ``here``) is not how it was made.
+            things, as what made them is recorded by identity. With
+            ``same_place``, used in the same place as well (``elsewhere``,
+            ``here``): what one stands for is then the other's. Without it, only
+            how they were made: whether a definition made elsewhere is the same
+            definition (``_stands_for_union``).
             """
             first_derivation = self._derivations.get(id(first))
             second_derivation = self._derivations.get(id(second))
@@ -1539,6 +1558,13 @@ with warnings.catch_warnings():
                 and first_derivation.below_nullable == second_derivation.below_nullable
                 and first_derivation.declared is second_derivation.declared
                 and _same_objects(first_derivation.chosen, second_derivation.chosen)
+                and (
+                    not same_place
+                    or (
+                        first_derivation.elsewhere == second_derivation.elsewhere
+                        and _same_objects(first_derivation.here, second_derivation.here)
+                    )
+                )
             )
 
         def _changed(self, ref: str, definition: pydantic_core_schema.CoreSchema) -> bool:
@@ -1735,7 +1761,7 @@ with warnings.catch_warnings():
                             derivation.made_from
                             and derivation.here
                             and all(
-                                self._same_definition(source, here)
+                                self._same_definition(source, here, same_place=False)
                                 for source in derivation.made_from
                                 for here in derivation.here
                             )
