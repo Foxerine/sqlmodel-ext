@@ -7977,13 +7977,231 @@ def test_final17_r4_b2_chained_cache_hit_observes_input_ref() -> None:
             c: Annotated[int, _HIntRef('f17-r4-b2-cc'), Strict(strict=None), Field(ge=10)]
 
 
+def test_final18_b1_nullable_cache_hit_does_not_bypass_kept() -> None:
+    """Inside ``nullable``, a metadata cache hit returns the cached dict directly to the next annotation without converting it to a ``definition-ref``."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _ReturnRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.definition_reference_schema(self.ref)
+
+    # 1. FN direct: field a caches ref_Strict(strict=None) from clean int; field b hits cache inside nullable then applies ge=1 on union-turned-int
+    with pytest.raises(TypeError, match=r'_SMFnDirect\.b attaches the constraint'):
+        class _SMFnDirect(SQLModelBase):
+            a: Annotated[int, _MakeIntRef('f18-b1-fn'), Strict(strict=None)]
+            b: Annotated[Annotated[int | str, _MakeIntRef('f18-b1-fn')] | None, Strict(strict=None), Field(ge=1)]
+
+    # 2. FN via Predicate: Predicate wraps the un-copied cached dict before ge=1
+    with pytest.raises(TypeError, match=r'_SMFnPred\.b attaches the constraint'):
+        class _SMFnPred(SQLModelBase):
+            a: Annotated[int, _MakeIntRef('f18-b1-pred'), Strict(strict=None)]
+            b: Annotated[
+                Annotated[int | str, _MakeIntRef('f18-b1-pred')] | None,
+                Strict(strict=None),
+                at.Predicate(lambda _v: True),
+                Field(ge=1),
+            ]
+
+    # 3. FP direct: field a has no constraint (Strict(strict=None) only); field b is clean int | None with ge=1
+    class _BMFp(BaseModel):
+        a: Annotated[int | str, _MakeIntRef('f18-b1-fp'), Strict(strict=None)]
+        b: Annotated[Annotated[int, _ReturnRef('f18-b1-fp')] | None, Strict(strict=None), Field(ge=1)]
+
+    assert _BMFp(a=1, b=None).b is None
+    assert _BMFp(a=1, b=5).b == 5
+
+    class _SMFp(SQLModelBase):
+        a: Annotated[int | str, _MakeIntRef('f18-b1-fp'), Strict(strict=None)]
+        b: Annotated[Annotated[int, _ReturnRef('f18-b1-fp')] | None, Strict(strict=None), Field(ge=1)]
+
+    assert _SMFp(a=1, b=None).b is None
+    assert _SMFp(a=1, b=5).b == 5
 
 
+def test_final18_b2_validates_union_handles_mutated_and_def_ref_derivations() -> None:
+    """``_validates_union`` must not return early on a derivation without checking ``definition-ref`` and ``_UNION_SCHEMA_TYPES``."""
+    def _identity(v: Any) -> Any:
+        return v
+
+    # 1. Derivation dict mutated in place into a union (or nullable)
+    class _MakeMutRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _ReturnMutRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.definition_reference_schema(self.ref)
+
+    class _MutateToUnion:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            d = handler.resolve_ref_schema(core_schema.definition_reference_schema(self.ref))
+            d.clear()
+            d.update(core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self.ref))
+            return core_schema.int_schema()
+
+    class _MutateToNullable:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            d = handler.resolve_ref_schema(core_schema.definition_reference_schema(self.ref))
+            d.clear()
+            d.update(core_schema.nullable_schema(core_schema.int_schema(), ref=self.ref))
+            return core_schema.int_schema()
+
+    class _BMMutUnion(BaseModel):
+        a: Annotated[int, _MakeMutRef('f18-b2-mut-u')]
+        b: Annotated[int, _ReturnMutRef('f18-b2-mut-u'), AfterValidator(_identity), Field(ge=1)]
+        c: Annotated[int, _MutateToUnion('f18-b2-mut-u')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMMutUnion(a=1, b='hello', c=1)  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMMutUnion\.b attaches the constraint'):
+        class _SMMutUnion(SQLModelBase):
+            a: Annotated[int, _MakeMutRef('f18-b2-mut-u')]
+            b: Annotated[int, _ReturnMutRef('f18-b2-mut-u'), AfterValidator(_identity), Field(ge=1)]
+            c: Annotated[int, _MutateToUnion('f18-b2-mut-u')]
+
+    class _BMMutNull(BaseModel):
+        a: Annotated[int, _MakeMutRef('f18-b2-mut-n')]
+        b: Annotated[int, _ReturnMutRef('f18-b2-mut-n'), AfterValidator(_identity), Field(ge=1)]
+        c: Annotated[int, _MutateToNullable('f18-b2-mut-n')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMMutNull(a=1, b=None, c=1)  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMMutNull\.b attaches the constraint'):
+        class _SMMutNull(SQLModelBase):
+            a: Annotated[int, _MakeMutRef('f18-b2-mut-n')]
+            b: Annotated[int, _ReturnMutRef('f18-b2-mut-n'), AfterValidator(_identity), Field(ge=1)]
+            c: Annotated[int, _MutateToNullable('f18-b2-mut-n')]
+
+    # 2. Derivation whose schema is a definition-ref to a union wrapped under a fixed ref
+    type _U = int | str
+
+    class _ReturnRefToU:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            ref_schema = handler.generate_schema(_U)
+            assert ref_schema['type'] == 'definition-ref'
+            return core_schema.definition_reference_schema(ref_schema['schema_ref'])
+
+    class _ReplaceWithAfter:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(_identity, handler(source), ref=self.ref)
+
+    class _BMDefRefDeriv(BaseModel):
+        u_anchor: _U
+        a: Annotated[int, _MakeMutRef('f18-b2-defref'), AfterValidator(_identity), Field(ge=1)]
+        b: Annotated[int, _ReturnRefToU(), _ReplaceWithAfter('f18-b2-defref')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMDefRefDeriv(u_anchor=1, a='hello', b=1)  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMDefRefDeriv\.a attaches the constraint'):
+        class _SMDefRefDeriv(SQLModelBase):
+            u_anchor: _U
+            a: Annotated[int, _MakeMutRef('f18-b2-defref'), AfterValidator(_identity), Field(ge=1)]
+            b: Annotated[int, _ReturnRefToU(), _ReplaceWithAfter('f18-b2-defref')]
 
 
+def test_final18_b3_keeps_none_checks_root_derivation_across_ref_and_made_from() -> None:
+    """``_keeps_none`` must not skip the root derivation after following a ``definition-ref``, ``made_from``, or ``_declared_keeps_none``."""
+    def _empty_to_none(v: Any) -> Any:
+        return None if v == '' else v
 
+    def _identity(v: Any) -> Any:
+        return v
 
+    class _WrapNullableAfter:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.no_info_after_validator_function(_identity, handler(source)),
+            )
 
+    # 1. Via type alias (definition-ref target is the PlainValidator derivation itself)
+    type _P = Annotated[int | None, PlainValidator(_empty_to_none)]
 
+    class _BMAlias(BaseModel):
+        x: Annotated[_P, _WrapNullableAfter(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMAlias(x='')  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMAlias\.x attaches the constraint'):
+        class _SMAlias(SQLModelBase):
+            x: Annotated[_P, _WrapNullableAfter(), Field(ge=1)]
+
+    # 2. Via made_from (outer plain hook obtains inner PlainValidator via handler(source))
+    class _PlainThroughHandler:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.no_info_plain_validator_function(_empty_to_none)
+
+    class _BMMadeFrom(BaseModel):
+        x: Annotated[int | None, PlainValidator(_empty_to_none), _PlainThroughHandler(), _WrapNullableAfter(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMMadeFrom(x='')  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMMadeFrom\.x attaches the constraint'):
+        class _SMMadeFrom(SQLModelBase):
+            x: Annotated[int | None, PlainValidator(_empty_to_none), _PlainThroughHandler(), _WrapNullableAfter(), Field(ge=1)]
+
+    # 3. Via _declared_keeps_none (probed opaque type alias whose root is PlainValidator)
+    class _Opaque:
+        pass
+
+    type _POpaque = Annotated[_Opaque | None, PlainValidator(_empty_to_none)]
+
+    class _BMDeclared(BaseModel):
+        x: Annotated[_POpaque, PlainValidator(_empty_to_none), _WrapNullableAfter(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMDeclared(x='')  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMDeclared\.x attaches the constraint'):
+        class _SMDeclared(SQLModelBase):
+            x: Annotated[_POpaque, PlainValidator(_empty_to_none), _WrapNullableAfter(), Field(ge=1)]
 
 
