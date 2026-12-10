@@ -9263,6 +9263,91 @@ def test_final20_r2_all_stored_cleanup_after_discriminator() -> None:
             x: Annotated[_SharedOpt, Field(ge=1)]
 
 
+def test_final20_r3_b1_chained_cache_hit_delegating_hook_not_false_positive() -> None:
+    """R3-B1: 2-level chained cache hit with a delegating hook (direct ref and inside nullable) must not FP."""
+    class _LaxInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.lax_or_strict_schema(
+                lax_schema=handler.generate_schema(Annotated[int | str, AfterValidator(int)]),
+                strict_schema=handler(source),
+            )
+
+    type _LaxIntAlias = Annotated[int, _LaxInt()]
+
+    class _DelegateToLaxInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_LaxIntAlias)
+
+    class _DelegateToNullableLaxInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(handler.generate_schema(_LaxIntAlias))
+
+    item2 = Annotated[int, _DelegateToLaxInt(), Strict(True), Strict(False), Field(ge=1)]
+    item_n2 = Annotated[int | None, _DelegateToNullableLaxInt(), Strict(True), Strict(False), Field(ge=1)]
+
+    # BaseModel and standalone SQLModelBase controls pass
+    class _BM(BaseModel):
+        a: Annotated[_LaxIntAlias, Strict(True), Strict(False)]
+        b: item2  # pyright: ignore[reportInvalidTypeForm]
+        c: item_n2  # pyright: ignore[reportInvalidTypeForm]
+
+    bm = _BM.model_validate({'a': '1', 'b': '2', 'c': None})
+    assert bm.a == 1 and bm.b == 2 and bm.c is None
+
+    class _SMAloneDirect(SQLModelBase):
+        b: item2  # pyright: ignore[reportInvalidTypeForm]
+
+    class _SMAloneNullable(SQLModelBase):
+        c: item_n2  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMAloneDirect.model_validate({'b': '2'}).b == 2
+    assert _SMAloneNullable.model_validate({'c': None}).c is None
+
+    # Q3 2-level controls: declared union delegating to alias must still be rejected
+    with pytest.raises(TypeError, match=r'_SMQ3Direct2\.b attaches the constraint'):
+        class _SMQ3Direct2(SQLModelBase):
+            a: Annotated[_LaxIntAlias, Strict(True), Strict(False)]
+            b: Annotated[bool | int, _DelegateToLaxInt(), Strict(True), Strict(False), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SMQ3Nullable2\.b attaches the constraint'):
+        class _SMQ3Nullable2(SQLModelBase):
+            a: Annotated[_LaxIntAlias, Strict(True), Strict(False)]
+            b: Annotated[bool | int | None, _DelegateToNullableLaxInt(), Strict(True), Strict(False), Field(ge=1)]
+
+    # R3-B1a: 2-level chained cache hit via definition-ref (direct alias warmup, two fields, tuple)
+    class _SMChainedAliasThenHook(SQLModelBase):
+        a: Annotated[_LaxIntAlias, Strict(True), Strict(False)]
+        b: item2  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMChainedAliasThenHook.model_validate({'a': '1', 'b': '2'}).b == 2
+
+    class _SMChainedTwoFields(SQLModelBase):
+        a: item2  # pyright: ignore[reportInvalidTypeForm]
+        b: item2  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMChainedTwoFields.model_validate({'a': '1', 'b': '2'}).b == 2
+
+    class _SMChainedTuple(SQLModelBase):
+        pair: tuple[item2, item2]  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMChainedTuple.model_validate({'pair': ('1', '2')}).pair == (1, 2)
+
+    # R3-B1b: 2-level chained cache hit inside nullable (subject = _copied(d1))
+    class _SMChainedNullable(SQLModelBase):
+        a: Annotated[_LaxIntAlias, Strict(True), Strict(False)]
+        b: item_n2  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMChainedNullable.model_validate({'a': '1', 'b': None}).b is None
+    assert _SMChainedNullable.model_validate({'a': '1', 'b': '2'}).b == 2
+
+
+
 
 
 
