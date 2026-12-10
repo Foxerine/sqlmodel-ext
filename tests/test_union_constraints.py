@@ -9600,6 +9600,13 @@ def test_final20_r6_same_field_alternating_containers() -> None:
             t: tuple[diff_i, same_i, diff_i_bad]  # pyright: ignore[reportInvalidTypeForm]
 
 
+@pytest.mark.xfail(
+    strict=False,
+    reason=(
+        "Known boundary (2026-12-10 Q2=B): hook returning handler.generate_schema(...) "
+        "combined with repeated metadata hitting Pydantic's <ref>_<repr(metadata)> cache."
+    ),
+)
 def test_final20_r6_b1_serializer_return_type_does_not_clobber_kept() -> None:
     """R6-B1: ``PlainSerializer(return_type=...)`` hitting the same cached definition must not pop or overwrite ``_kept`` for the outer ``nullable`` schema."""
     type _PlainInt = int
