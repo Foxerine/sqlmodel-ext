@@ -519,19 +519,24 @@ if _missing_methods := [name for name in _GENERATE_SCHEMA_METHODS if not callabl
         + "which this pydantic version does not have; install a sqlmodel-ext release that supports it."
     )
 
-_MODEL_GUARDS: typing.Final = ('get_definition_ref_schema', 'get_schema_or_ref')
+try:
+    # Internal API: the reference Pydantic's ``_model_schema`` generates a model under (Pydantic 2.14 has it, 2.12 not).
+    from pydantic._internal._type_refs import model_type_ref
+    _model_reference: typing.Callable[[type[BaseModel]], str] | None = model_type_ref
+except ImportError:  # Pydantic 2.12: its guard computes the reference from the model itself
+    _model_reference = None
+
+_MODEL_GUARD: typing.Final = 'get_schema_or_ref' if _model_reference is None else 'get_definition_ref_schema'
 """
-The context Pydantic's ``_model_schema`` generates a model inside, on the generator's definitions (newer, older Pydantic).
+The context Pydantic's ``_model_schema`` generates a model inside, on the generator's definitions.
 
 Inside it a reference to the model itself is a reference to its definition
 (``_ConstraintRecorder._inside``).
 """
 
-if not any(
-    callable(getattr(type(GenerateSchema(ConfigWrapper({}, check=False)).defs), name, None)) for name in _MODEL_GUARDS
-):
+if not callable(getattr(type(GenerateSchema(ConfigWrapper({}, check=False)).defs), _MODEL_GUARD, None)):
     raise ImportError(
-        f"sqlmodel-ext uses one of pydantic's GenerateSchema.defs.{', .'.join(_MODEL_GUARDS)}, "
+        f"sqlmodel-ext uses pydantic's GenerateSchema.defs.{_MODEL_GUARD}, "
         + "which this pydantic version does not have; install a sqlmodel-ext release that supports it."
     )
 
@@ -632,15 +637,6 @@ def _result_schema(schema: pydantic_core_schema.CoreSchema) -> pydantic_core_sch
     if schema['type'] == 'chain':
         return schema['steps'][-1] if schema['steps'] else None
     return None
-
-
-def _carried_reference(schema: pydantic_core_schema.CoreSchema) -> str | None:
-    """The reference ``schema`` carries: its ``ref``, or the one it refers to, inside the ``definitions`` around it."""
-    if schema['type'] == 'definitions':
-        return _carried_reference(schema['schema'])
-    if schema['type'] == 'definition-ref':
-        return schema['schema_ref']
-    return schema.get('ref')
 
 
 class _Node(NamedTuple):
@@ -991,23 +987,24 @@ with warnings.catch_warnings():
         @contextlib.contextmanager
         def _inside(self, model: type[BaseModel]) -> Generator[None]:
             """
-            Inside ``model`` on the definitions, as ``_model_schema`` generates it (``_MODEL_GUARDS``).
+            Inside ``model`` on the definitions, as ``_model_schema`` generates it (``_MODEL_GUARD``).
 
             A reference to the model itself (``list['M']``) is then a
             reference to its definition. Outside, Pydantic takes the schema the
             model was built with and adds its definitions -- the final ones,
             which a later field's schema given the same ``ref`` as an earlier
             field's had replaced -- before the fields after it are generated.
-            The model's reference is the one its built schema carries.
+            The guard is entered with the reference ``_model_schema`` uses
+            (``model_type_ref``), not one read off the built schema: a model's
+            own ``__get_pydantic_core_schema__`` may wrap it without one, or
+            give it another.
             """
-            if (guard := getattr(self.defs, 'get_definition_ref_schema', None)) is None:
-                with getattr(self.defs, 'get_schema_or_ref')(model):
+            if _model_reference is None:
+                with getattr(self.defs, _MODEL_GUARD)(model):
                     yield
-                return
-            if (ref := _carried_reference(model.__pydantic_core_schema__)) is None:
-                raise RuntimeError(f"{model.__name__}'s schema has no reference: Pydantic gives a model's schema one")
-            with guard(ref=ref):
-                yield
+            else:
+                with self.defs.get_definition_ref_schema(ref=_model_reference(model)):
+                    yield
 
         def _generate_extras_schemas(self, model: type[BaseModel]) -> None:
             """Generate the schemas of the keys and values of ``model``'s extra fields as the installed Pydantic's ``_model_schema`` does."""
