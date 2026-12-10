@@ -541,7 +541,7 @@ if not callable(getattr(type(GenerateSchema(ConfigWrapper({}, check=False)).defs
     )
 
 
-_NOTHING_CHOSEN: typing.Final[frozenset[int | str]] = frozenset()
+_NOTHING_CHOSEN: typing.Final[frozenset[int]] = frozenset()
 """No hook's own choices gone through yet (``_ConstraintRecorder._validates_union``)."""
 
 _VALUE_WRAPPER_TYPES: typing.Final = frozenset({
@@ -1130,7 +1130,10 @@ with warnings.catch_warnings():
                 # replaced since. It is not made out of ``schema``: made in an earlier place, what it validates is
                 # judged here by the schemas alone, and ``schema`` as everything here (``_Derivation.elsewhere`` and
                 # ``here``, on each copy kept of it from now on). The constraint is attached to ``schema`` and applied
-                # to what that definition validates: judged at both.
+                # to what that definition validates: judged at both. A reference ``schema`` is recorded as where it
+                # is used, as when Pydantic does apply the metadata below.
+                if schema['type'] == 'definition-ref':
+                    self._observe(schema)
                 self._kept[id(result)] = schema
                 if application is not None:
                     self._applications.append(self._applications[application]._replace(schema=self._copied(result)))
@@ -1485,7 +1488,7 @@ with warnings.catch_warnings():
                 followed: frozenset[str],
                 *,
                 non_null: bool = False,
-                chosen: frozenset[int | str] = _NOTHING_CHOSEN,
+                chosen: frozenset[int] = _NOTHING_CHOSEN,
         ) -> bool:
             """
             Whether the value ``schema`` validates is a union, judged by the schemas alone (``followed``, ``non_null`` as ``_stands_for_union``).
@@ -1495,17 +1498,19 @@ with warnings.catch_warnings():
             here. What the schema hands the value on to does -- its inside, a
             copy of what it obtained, another hook's schema around that --
             except what a hook obtained for another type than it was handed
-            (``_Derivation.chosen``: an input it parses, its own choice):
-            ``chosen`` holds those of the hooks' schemas gone through, by
-            identity and by the references they mention.
+            (``_Derivation.chosen``: an input it parses, its own choice), the
+            very schema it got, with all below it: ``chosen`` holds those of the
+            hooks' schemas gone through. By identity only: a reference with the
+            same name reached otherwise (the declared alias's own definition
+            refers to it) is the value's.
             """
-            if id(schema) in chosen or (schema['type'] == 'definition-ref' and schema['schema_ref'] in chosen):
+            if id(schema) in chosen:
                 return False
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
                 made_non_null = non_null or (derivation.below_nullable and not self._keeps_none(schema, frozenset()))
                 if derivation.chosen:
-                    chosen = chosen | {id(part) for part in derivation.chosen} | _mentioned_refs(derivation.chosen)
+                    chosen = chosen | {id(part) for part in derivation.chosen}
                 return any(
                     self._validates_union(child, followed, non_null=made_non_null, chosen=chosen)
                     for child in _value_children(schema)
