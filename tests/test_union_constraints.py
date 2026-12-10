@@ -9413,6 +9413,126 @@ def test_final20_r4_empty_made_from_elsewhere_guard() -> None:
             x: Annotated[int, _SeedBase(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
 
 
+def test_final20_r5_b1_stale_kept_does_not_leak_across_same_field() -> None:
+    """R5-B1: ``_kept[id(result)]`` set by an unconstrained earlier element must not leak to a later ``_made_of`` hit in the same field."""
+    type _PlainInt = int
+
+    class _DelegateToPlain:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_PlainInt)
+
+    # Unconstrained bool | int (legal!) followed by constrained PlainInt (legal!) in the same field
+    elem0 = Annotated[bool | int, _DelegateToPlain(), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+    elem1 = Annotated[_PlainInt, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+    elem1_nullable = Annotated[_PlainInt | None, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # Controls: BaseModel and separate fields both pass
+    class _BMPair(BaseModel):
+        a: Annotated[_PlainInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        pair: tuple[elem0, elem1]  # pyright: ignore[reportInvalidTypeForm]
+        pair_n: tuple[elem0, elem1_nullable]  # pyright: ignore[reportInvalidTypeForm]
+
+    bm = _BMPair.model_validate({'a': 1, 'pair': (True, 2), 'pair_n': (False, None)})
+    assert bm.pair == (1, 2) and bm.pair_n == (0, None)
+
+    class _SMSeparate(SQLModelBase):
+        a: Annotated[_PlainInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        x: elem0  # pyright: ignore[reportInvalidTypeForm]
+        y: elem1  # pyright: ignore[reportInvalidTypeForm]
+        z: elem1_nullable  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMSeparate.model_validate({'a': 1, 'x': True, 'y': 2, 'z': None}).y == 2
+
+    # Same-field tuple (direct ref and inline nullable) must not leak elem0's _kept entry onto elem1
+    class _SMPairDirect(SQLModelBase):
+        a: Annotated[_PlainInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        pair: tuple[elem0, elem1]  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMPairDirect.model_validate({'a': 1, 'pair': (True, 2)}).pair == (1, 2)
+
+    class _SMPairNullable(SQLModelBase):
+        a: Annotated[_PlainInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        pair: tuple[elem0, elem1_nullable]  # pyright: ignore[reportInvalidTypeForm]
+
+    assert _SMPairNullable.model_validate({'a': 1, 'pair': (True, None)}).pair == (1, None)
+
+
+def test_final20_r5_same_place_deep_chain_and_mixed_tuple_guards() -> None:
+    """Guards for ``same_place``: 3-level chains and mixed valid/Q3 tuples in the same field."""
+    class _LaxInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.lax_or_strict_schema(
+                lax_schema=handler.generate_schema(Annotated[int | str, AfterValidator(int)]),
+                strict_schema=handler(source),
+            )
+
+    type _LaxIntAlias = Annotated[int, _LaxInt()]
+    type _PlainInt = int
+
+    class _DelegateToLax:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_LaxIntAlias)
+
+    class _DelegateToNullableLax:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(handler.generate_schema(_LaxIntAlias))
+
+    class _DelegateToPlain:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_PlainInt)
+
+    class _DelegateToNullablePlain:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(handler.generate_schema(_PlainInt))
+
+    # 3-level valid chains (direct and nullable)
+    class _SM3LevelOk(SQLModelBase):
+        a: Annotated[_LaxIntAlias, Strict(True), Strict(False), Strict(True)]
+        b: Annotated[int, _DelegateToLax(), Strict(True), Strict(False), Strict(True), Field(ge=1)]
+        c: Annotated[int | None, _DelegateToNullableLax(), Strict(True), Strict(False), Strict(True), Field(ge=1)]
+
+    inst = _SM3LevelOk.model_validate({'a': 1, 'b': 2, 'c': None})
+    assert inst.b == 2 and inst.c is None
+
+    # 3-level Q3 chains (direct and nullable) rejected
+    with pytest.raises(TypeError, match=r'_SM3LevelQ3Direct\.b attaches the constraint'):
+        class _SM3LevelQ3Direct(SQLModelBase):
+            a: Annotated[_PlainInt, Strict(strict=None), Strict(strict=None), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[bool | int, _DelegateToPlain(), Strict(strict=None), Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SM3LevelQ3Nullable\.b attaches the constraint'):
+        class _SM3LevelQ3Nullable(SQLModelBase):
+            a: Annotated[_PlainInt, Strict(strict=None), Strict(strict=None), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[bool | int | None, _DelegateToNullablePlain(), Strict(strict=None), Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # Mixed Q3 + valid in same tuple field (both orders) rejected
+    bad_d = Annotated[bool | int, _DelegateToPlain(), Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+    ok_d = Annotated[int, _DelegateToPlain(), Strict(strict=None), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMMixedBadFirst\.pair attaches the constraint'):
+        class _SMMixedBadFirst(SQLModelBase):
+            a: Annotated[_PlainInt, Strict(strict=None), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            pair: tuple[bad_d, ok_d]  # pyright: ignore[reportInvalidTypeForm]
+
+    with pytest.raises(TypeError, match=r'_SMMixedOkFirst\.pair attaches the constraint'):
+        class _SMMixedOkFirst(SQLModelBase):
+            a: Annotated[_PlainInt, Strict(strict=None), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            pair: tuple[ok_d, bad_d]  # pyright: ignore[reportInvalidTypeForm]
+
+
+
 
 
 
