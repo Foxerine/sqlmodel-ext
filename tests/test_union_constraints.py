@@ -8632,6 +8632,190 @@ def test_final19_r2_b3_made_of_drops_ref_derivation_q3_fn() -> None:
             b: Annotated[bool | int, _TurnIntoMyInt(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
 
 
+def test_final19_r3_recorder_definitions_guards() -> None:
+    """Guards for ``_RecorderDefinitions``: discriminated unions, built pydantic dataclass/recursive/generic/RootModel, class-level ``definitions_schema``, and ``ZeroIfNone`` control."""
+    type _OptAfter = Annotated[int | None, AfterValidator(lambda v: v)]
+
+    # 1. Built child with discriminated union + parent Field(discriminator=...)
+    class _CatR3(SQLModelBase):
+        kind: Literal['cat'] = 'cat'
+        x: int = 1
+
+    class _DogR3(SQLModelBase):
+        kind: Literal['dog'] = 'dog'
+        x: int = 2
+
+    type _PetR3 = Annotated[_CatR3 | _DogR3, Field(discriminator='kind')]
+
+    class _PetChild(SQLModelBase):
+        p1: _PetR3
+        p2: _PetR3
+
+    class _PetParentOk(SQLModelBase):
+        child: _PetChild
+        p: Annotated[_CatR3 | _DogR3, Field(discriminator='kind')]
+        p2: _PetR3
+
+    inst = _PetParentOk(child=_PetChild(p1=_CatR3(), p2=_DogR3()), p=_CatR3(), p2=_DogR3())
+    assert inst.p.kind == 'cat' and inst.p2.kind == 'dog'
+
+    with pytest.raises(TypeError, match=r'_PetParentBad\.p attaches the constraint'):
+        class _PetParentBad(SQLModelBase):
+            child: _PetChild
+            p: Annotated[_CatR3 | _DogR3, Field(discriminator='kind'), Field(ge=1)]
+
+    # 2. Built pydantic dataclass, recursive model, generic BaseModel, RootModel unpacking shared alias
+    @pydantic.dataclasses.dataclass
+    class _BuiltDC:
+        a: _OptAfter
+        b: _OptAfter
+
+    class _RecModel(SQLModelBase):
+        v1: _OptAfter
+        v2: _OptAfter
+        nxt: '_RecModel | None' = None
+
+    _RecModel.model_rebuild()
+
+    class _GenBM[T](BaseModel):
+        a: T
+        b: T
+
+    class _RootOpt(RootModel[tuple[_OptAfter, _OptAfter]]):
+        pass
+
+    for field_tp in (_BuiltDC, _RecModel, _GenBM[_OptAfter], _RootOpt):
+        with pytest.raises(TypeError, match=r'_SMWithBuilt\.x attaches the constraint'):
+            class _SMWithBuilt(SQLModelBase):
+                f: field_tp  # pyright: ignore[reportInvalidTypeForm]
+                x: Annotated[_OptAfter, Field(ge=1)]
+
+    # 3. Class-level __get_pydantic_core_schema__ returning definitions_schema(...) (exercises _unpacked lookup)
+    class _CustomDefsInt:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            ref = 'f19_r3_custom_defs_int'
+            return core_schema.definitions_schema(
+                core_schema.definition_reference_schema(ref),
+                [core_schema.int_schema(ref=ref)],
+            )
+
+    class _CustomDefsUnion:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            ref = 'f19_r3_custom_defs_union'
+            return core_schema.definitions_schema(
+                core_schema.definition_reference_schema(ref),
+                [core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()], ref=ref)],
+            )
+
+    class _CustomDefsNullable:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            ref = 'f19_r3_custom_defs_nullable'
+            return core_schema.definitions_schema(
+                core_schema.definition_reference_schema(ref),
+                [core_schema.nullable_schema(core_schema.int_schema(), ref=ref)],
+            )
+
+    class _CustomDefsDiscrim:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            a = core_schema.typed_dict_schema({'k': core_schema.typed_dict_field(core_schema.literal_schema(['a']))}, ref='f19_r3_cdd_a')
+            b = core_schema.typed_dict_schema({'k': core_schema.typed_dict_field(core_schema.literal_schema(['b']))}, ref='f19_r3_cdd_b')
+            return core_schema.definitions_schema(
+                core_schema.union_schema([core_schema.definition_reference_schema('f19_r3_cdd_a'), core_schema.definition_reference_schema('f19_r3_cdd_b')]),
+                [a, b],
+            )
+
+    class _SMCustomDefsOk(SQLModelBase):
+        a: Annotated[_CustomDefsInt, Field(ge=1)]
+        b: Annotated[_CustomDefsDiscrim, Field(discriminator='k')]
+
+    assert _SMCustomDefsOk.model_validate({'a': 5, 'b': {'k': 'a'}}).a == 5
+
+    with pytest.raises(TypeError, match=r'_SMCustomDefsUnion\.a attaches the constraint'):
+        class _SMCustomDefsUnion(SQLModelBase):
+            a: Annotated[_CustomDefsUnion, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SMCustomDefsNullable\.a attaches the constraint'):
+        class _SMCustomDefsNullable(SQLModelBase):
+            a: Annotated[_CustomDefsNullable, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SMCustomDefsDiscrimBad\.b attaches the constraint'):
+        class _SMCustomDefsDiscrimBad(SQLModelBase):
+            b: Annotated[_CustomDefsDiscrim, Field(discriminator='k'), Field(ge=1)]
+
+    # 4. Control for R3-B1: single-type ZeroIfNone with Strict(strict=None) unpacked from child must stay allowed
+    class _CoerceNoneToZero:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: 0 if v is None else v,
+                core_schema.nullable_schema(handler(source)),
+            )
+
+    type _ZeroIfNone = Annotated[int, _CoerceNoneToZero()]
+
+    class _SMZeroStrictChild(SQLModelBase):
+        z1: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        z2: Annotated[_ZeroIfNone, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+
+    class _SMZeroStrictParent(SQLModelBase):
+        child: _SMZeroStrictChild
+        y: Annotated[_ZeroIfNone, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    assert _SMZeroStrictParent.model_validate({'child': {'z1': None, 'z2': 1}, 'y': 5}).y == 5
+
+
+def test_final19_r3_b1_unpacked_cached_metadata_fn() -> None:
+    """R3-B1: ``_apply_single_annotation`` hitting ``_unpacked`` for ``<ref>_<repr(metadata)>`` must not drop ``here`` and miss union constraints."""
+    type _OptAfter = Annotated[int | None, AfterValidator(lambda v: v)]
+    type _UnionPlain = Annotated[bool | int, PlainValidator(lambda v: 1)]
+    type _UnionAfter = Annotated[bool | int, AfterValidator(lambda v: v)]
+
+    class _SMOptStrictChild(SQLModelBase):
+        v1: Annotated[_OptAfter, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        v2: Annotated[_OptAfter, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        p1: Annotated[_UnionPlain, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        p2: Annotated[_UnionPlain, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        u1: Annotated[_UnionAfter, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        u2: Annotated[_UnionAfter, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+
+    class _BMOptStrictParent(BaseModel):
+        child: _SMOptStrictChild
+        y: Annotated[_OptAfter, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    sample = _SMOptStrictChild(v1=None, v2=None, p1=1, p2=1, u1=1, u2=1)
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMOptStrictParent(child=sample, y=None)
+
+    with pytest.raises(TypeError, match=r'_SMOptStrictParent\.y attaches the constraint'):
+        class _SMOptStrictParent(SQLModelBase):
+            child: _SMOptStrictChild
+            y: Annotated[_OptAfter, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMPlainStrictParent\.y attaches the constraint'):
+        class _SMPlainStrictParent(SQLModelBase):
+            child: _SMOptStrictChild
+            y: Annotated[_UnionPlain, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMUnionStrictParent\.y attaches the constraint'):
+        class _SMUnionStrictParent(SQLModelBase):
+            child: _SMOptStrictChild
+            y: Annotated[_UnionAfter, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+
+
 
 
 
