@@ -6537,6 +6537,261 @@ def test_final15_r5_schemas_only_nested_alias_and_chained_refs_guards() -> None:
     assert _SM3b.model_validate({'x': (5, 5, 5)}).x == (5, 5, 5)
 
 
+type _Final16B2DefaultUnion = Annotated[bool | int, Field(default=1)]
+type _Final16B3SharedInt = int
+
+
+def test_final16_b1_predicate_and_not_on_fixed_ref_match_pydantic() -> None:
+    """B1: non-constraint metadata handled by apply_known_metadata (Predicate/Not) copies definition-ref at application time."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    # B1a: fixed ref is int when Predicate / Not copies it, later replaced by union -> valid in BaseModel, must be allowed
+    for idx, meta in enumerate((at.Predicate(lambda v: True), at.Not(lambda v: False))):
+        ref_name = f'f16-b1a-{idx}'
+
+        class _BMOk(BaseModel):
+            x: tuple[
+                Annotated[int, _MakeIntRef(ref_name), meta, Field(ge=1)],
+                Annotated[int, _MakeUnionRef(ref_name)],
+            ]
+
+        assert _BMOk.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+        with pytest.raises(ValidationError):
+            _ = _BMOk.model_validate({'x': ('abc', 'abc')})
+
+        class _SMOk(SQLModelBase):
+            x: tuple[
+                Annotated[int, _MakeIntRef(ref_name), meta, Field(ge=1)],
+                Annotated[int, _MakeUnionRef(ref_name)],
+            ]
+
+        assert _SMOk.model_validate({'x': (5, 'abc')}).x == (5, 'abc')
+
+    # B1b: class-level __get_pydantic_core_schema__ produces union ref copied by Predicate / Not, later replaced by int -> crashes in BaseModel, must be rejected
+    for idx, meta in enumerate((at.Predicate(lambda v: True), at.Not(lambda v: False))):
+        ref_name = f'f16-b1b-{idx}'
+
+        class _UnionRefCls:
+            @classmethod
+            def __get_pydantic_core_schema__(
+                cls, _source: Any, _handler: GetCoreSchemaHandler,
+            ) -> core_schema.CoreSchema:
+                return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=ref_name)
+
+        class _IntRefCls:
+            @classmethod
+            def __get_pydantic_core_schema__(
+                cls, _source: Any, _handler: GetCoreSchemaHandler,
+            ) -> core_schema.CoreSchema:
+                return core_schema.int_schema(ref=ref_name)
+
+        class _BMBad(BaseModel):
+            x: tuple[Annotated[_UnionRefCls, meta, Field(ge=1)], _IntRefCls]
+
+        with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+            _ = _BMBad.model_validate({'x': ('abc', 1)})
+
+        with pytest.raises(TypeError, match=r'_SMBad\.x attaches the constraint'):
+            class _SMBad(SQLModelBase):
+                x: tuple[Annotated[_UnionRefCls, meta, Field(ge=1)], _IntRefCls]
+
+
+def test_final16_b2_in_place_mutation_of_value_chain_descendant_rejected() -> None:
+    """B2: mutating a descendant node of an obtained value chain in place must not pass as unchanged."""
+    class _DefaultUnionCls:
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.with_default_schema(
+                core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()]),
+                default=1,
+            )
+
+    class _MutateChildInPlace:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            schema: Any = handler(source)
+            inner: dict[str, Any] = schema['schema']
+            inner.clear()
+            inner.update(core_schema.int_schema())
+            return schema
+
+    class _MutateGrandchildInPlace:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            schema: Any = handler(source)  # nullable(default(union))
+            inner: dict[str, Any] = schema['schema']['schema']
+            inner.clear()
+            inner.update(core_schema.int_schema())
+            return schema
+
+    class _MutateResolvedAliasChild:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            schema: Any = handler.resolve_ref_schema(handler(source))
+            _ = schema.pop('ref', None)
+            inner: dict[str, Any] = schema['schema']
+            inner.clear()
+            inner.update(core_schema.int_schema())
+            return schema
+
+    with pytest.raises(TypeError, match=r'_SMDirect\.x attaches the constraint'):
+        class _SMDirect(SQLModelBase):
+            x: Annotated[_DefaultUnionCls, _MutateChildInPlace(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SMNullable\.x attaches the constraint'):
+        class _SMNullable(SQLModelBase):
+            x: Annotated[_DefaultUnionCls | None, _MutateGrandchildInPlace(), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SMAlias\.x attaches the constraint'):
+        class _SMAlias(SQLModelBase):
+            x: Annotated[_Final16B2DefaultUnion, _MutateResolvedAliasChild(), Field(ge=1)]
+
+
+def test_final16_b3_cross_field_shared_defs_match_pydantic() -> None:
+    """B3: all fields/extras/computed_fields/model_serializers of a model share one GenerateSchema.defs in Pydantic."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    class _MakeNullableRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(core_schema.int_schema(), ref=self._ref)
+
+    # 1. Cross-field fixed ref replacement (union)
+    class _BMCrossUnion(BaseModel):
+        a: Annotated[int, _MakeIntRef('f16-b3-u'), BeforeValidator(lambda v: v), Field(ge=1)]
+        b: Annotated[int, _MakeUnionRef('f16-b3-u')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMCrossUnion.model_validate({'a': 'abc', 'b': 'xyz'})
+
+    with pytest.raises(TypeError, match=r'_SMCrossUnion\.a attaches the constraint'):
+        class _SMCrossUnion(SQLModelBase):
+            a: Annotated[int, _MakeIntRef('f16-b3-u'), BeforeValidator(lambda v: v), Field(ge=1)]
+            b: Annotated[int, _MakeUnionRef('f16-b3-u')]
+
+    # 2. Cross-field fixed ref replacement (nullable + AfterValidator)
+    class _BMCrossNullable(BaseModel):
+        a: Annotated[int, _MakeIntRef('f16-b3-n'), AfterValidator(lambda v: v), Field(ge=1)]
+        b: Annotated[int, _MakeNullableRef('f16-b3-n')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMCrossNullable.model_validate({'a': None, 'b': None})
+
+    with pytest.raises(TypeError, match=r'_SMCrossNullable\.a attaches the constraint'):
+        class _SMCrossNullable(SQLModelBase):
+            a: Annotated[int, _MakeIntRef('f16-b3-n'), AfterValidator(lambda v: v), Field(ge=1)]
+            b: Annotated[int, _MakeNullableRef('f16-b3-n')]
+
+    # 3. Cross-field in-place mutation of shared type alias definition
+    class _MutateSharedAlias:
+        def __get_pydantic_core_schema__(
+            self, _source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            defn: Any = handler.resolve_ref_schema(handler.generate_schema(_Final16B3SharedInt))
+            defn.clear()
+            defn.update(core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()]))
+            return core_schema.int_schema()
+
+    class _BMCrossMutate(BaseModel):
+        a: Annotated[_Final16B3SharedInt, BeforeValidator(lambda v: v), Field(ge=1)]
+        b: Annotated[int, _MutateSharedAlias()]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMCrossMutate.model_validate({'a': 'abc', 'b': 1})
+
+    with pytest.raises(TypeError, match=r'_SMCrossMutate\.a attaches the constraint'):
+        class _SMCrossMutate(SQLModelBase):
+            a: Annotated[_Final16B3SharedInt, BeforeValidator(lambda v: v), Field(ge=1)]
+            b: Annotated[int, _MutateSharedAlias()]
+
+    # 4. Order guard: Pydantic generates extras BEFORE fields, so a field's ref overrides extras' ref
+    class _BMExtraBeforeField(BaseModel):
+        model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra='allow')
+        __pydantic_extra__: dict[str, Annotated[int, _MakeUnionRef('f16-b3-order')]]
+        a: Annotated[int, _MakeIntRef('f16-b3-order'), BeforeValidator(lambda v: v), Field(ge=1)]
+
+    assert _BMExtraBeforeField.model_validate({'a': 5, 'k': 3}).a == 5
+    with pytest.raises(ValidationError):
+        _ = _BMExtraBeforeField.model_validate({'a': 'abc'})
+
+    class _SMExtraBeforeField(SQLModelBase):
+        model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(extra='allow')
+        __pydantic_extra__: dict[str, Annotated[int, _MakeUnionRef('f16-b3-order')]]
+        a: Annotated[int, _MakeIntRef('f16-b3-order'), BeforeValidator(lambda v: v), Field(ge=1)]
+
+    assert _SMExtraBeforeField.model_validate({'a': 5, 'k': 3}).a == 5
+
+
+def test_final16_supplemental_guards() -> None:
+    """Supplemental passing guards: regular-field @field_serializer, PlainSerializer/WrapSerializer return_type."""
+    # Regular field serializer return_type with union constraint is rejected
+    with pytest.raises(TypeError, match=r'_SMFieldSer\.x attaches the constraint'):
+        class _SMFieldSer(SQLModelBase):
+            x: int
+
+            @field_serializer('x')
+            def ser_x(self, v: int) -> Annotated[bool | int, Field(ge=1)]:
+                return v
+
+    # PlainSerializer / WrapSerializer on int | None with return_type allowed; bad return_type rejected
+    class _SMSerOk(SQLModelBase):
+        a: Annotated[int | None, PlainSerializer(lambda v: v, return_type=int | None), Field(ge=1)] = None
+        b: Annotated[int | None, WrapSerializer(lambda v, h: h(v), return_type=int), Field(ge=1)] = None
+
+    assert _SMSerOk(a=None, b=None).a is None
+    assert _SMSerOk(a=2, b=3).b == 3
+
+    with pytest.raises(TypeError, match=r'_SMPlainSerBad\.x attaches the constraint'):
+        class _SMPlainSerBad(SQLModelBase):
+            x: Annotated[int, PlainSerializer(lambda v: v, return_type=Annotated[bool | int, Field(ge=1)])]
+
+    with pytest.raises(TypeError, match=r'_SMWrapSerBad\.x attaches the constraint'):
+        class _SMWrapSerBad(SQLModelBase):
+            x: Annotated[int, WrapSerializer(lambda v, h: h(v), return_type=Annotated[bool | int, Field(ge=1)])]
+
+
+
 
 
 
