@@ -99,10 +99,11 @@ def validate_list(cls, items: Sequence[Any]) -> list[Self]
 
 上面被拒的两种 `T | None` 写法，不拒的话传 `None` 会在运行时抛裸 `TypeError`。检查跟随 Pydantic 自己的 schema 生成：凡是 Pydantic 把约束作用到联合上的地方都拒绝，也只在这些地方拒绝，包括嵌套位置（`list[Annotated[bool | int, Field(ge=1)]]`）、类型别名（泛型别名按实参代入）、类型变量、`Final[...]`。Pydantic 不为之生成 schema 的位置（`Callable[..., X]`、不透明类型的参数）不检查：那里的约束本来就不会被应用。除字段外，`@computed_field` 的返回类型（连同作用于它的字段序列化器）、额外字段（`extra='allow'` 且标注了 `__pydantic_extra__`）的键和值、`@model_serializer` 的返回类型也会检查；额外字段报为 `__pydantic_extra__`，模型序列化器报它的方法名。字段里用到的 `TypedDict`、dataclass、`NamedTuple`，以及尚未构建的普通 `BaseModel`，是作为该字段的一部分生成的，所以它们的约束也会检查，并报在这个字段上；已构建的普通 `BaseModel` 不检查。校验器不构成例外：即使前面有校验器把联合变成了单一类型，后面的约束照样拒绝——这时请直接声明那个类型，不要声明联合。
 
-**不保证的写法**：自定义的 `__get_pydantic_core_schema__` 若有下面两种做法，这项检查的结果不作保证，可能漏报，也可能误报：
+**不保证的写法**：这项检查防的是粗心写错。故意用罕见或不寻常的写法，它就可能漏报，也可能误报，结果不作保证。目前已知的这类写法，都出现在自定义的 `__get_pydantic_core_schema__` 里：
 
 - 给返回的 schema 写死一个 `ref`，并在同一个模型里多处使用；后一处会替换前一处引用的定义。
 - 原地改写它拿到的 schema 中决定校验的部分（换掉内层 schema、改类型、改指向的引用），或原地改写解析出的共享定义。只改 `serialization`、`metadata` 这类不影响校验的键（序列化器常这样做）不在此列。
+- 返回用 `handler.generate_schema(...)` 生成的另一个类型的 schema（例如把类型委托给一个别名），同时同一组 metadata 在模型里出现不止一处。Pydantic 会缓存给某个定义套用 metadata 的结果，后一处直接复用前一处做出的那份。
 
 `ref` 在 Pydantic 里是 schema 的唯一标识：请给不同的 schema 不同的 `ref`，并返回新的 schema，而不是改写拿到的那份。漏报时，行为与不做这项检查时相同。
 
