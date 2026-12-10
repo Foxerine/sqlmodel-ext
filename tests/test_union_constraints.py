@@ -7230,6 +7230,281 @@ def test_final16_r3_inside_mutual_rebuild_and_inheritance_guards() -> None:
     assert _SMCustomReb.model_validate({'z': 1, 'a': 5, 'b': 'x'}).a == 5
 
 
+def test_final17_b1_cached_ref_metadata_does_not_overwrite_derivation() -> None:
+    """Pydantic's ``<ref>_<repr(metadata)>`` cache hit keeps its original derivation and is judged at both."""
+    class _HAfterRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(lambda v: v, handler(source), ref=self.ref)
+
+    class _HIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _HUnionRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.str_schema(), core_schema.int_schema()], ref=self.ref)
+
+    class _ToDef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler(source)
+
+    class _HBeforeRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(
+                lambda v: v, core_schema.definition_reference_schema(self.ref),
+            )
+
+    # 1. FN: Field b hits cached after(f, str | int) under r_Strict(strict=None); BaseModel raises bare TypeError
+    class _BMFn(BaseModel):
+        a: Annotated[str | int, _HAfterRef('f17-b1-fn'), Strict(strict=None), _ToDef()]
+        b: Annotated[int, _HIntRef('f17-b1-fn'), Strict(strict=None), PydanticField(pattern='^a')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'pattern'"):
+        _ = _BMFn(a='a', b=1)
+
+    with pytest.raises(TypeError, match=r'_SMFn\.b attaches the constraint'):
+        class _SMFn(SQLModelBase):
+            a: Annotated[str | int, _HAfterRef('f17-b1-fn'), Strict(strict=None), _ToDef()]
+            b: Annotated[int, _HIntRef('f17-b1-fn'), Strict(strict=None), PydanticField(pattern='^a')]
+
+    # 2. FP: Field b (no constraint) hits cached after(f, int) and must not poison Field c (pure int + ge=10)
+    class _BMFp(BaseModel):
+        a: Annotated[int, _HAfterRef('f17-b1-fp'), Strict(strict=None), _ToDef()]
+        b: Annotated[str | int, _HUnionRef('f17-b1-fp'), Strict(strict=None)]
+        c: Annotated[int, _HBeforeRef('f17-b1-fp_Strict(strict=None)'), Field(ge=10)]
+
+    assert _BMFp(a=1, b=2, c=15).c == 15
+
+    class _SMFp(SQLModelBase):
+        a: Annotated[int, _HAfterRef('f17-b1-fp'), Strict(strict=None), _ToDef()]
+        b: Annotated[str | int, _HUnionRef('f17-b1-fp'), Strict(strict=None)]
+        c: Annotated[int, _HBeforeRef('f17-b1-fp_Strict(strict=None)'), Field(ge=10)]
+
+    assert _SMFp(a=1, b=2, c=15).c == 15
+
+    # 3. Control: two int fields hitting same cached ref both allowed
+    class _SMOk(SQLModelBase):
+        a: Annotated[int, _HIntRef('f17-b1-ok'), Field(ge=1), _ToDef()]
+        b: Annotated[int, _HIntRef('f17-b1-ok'), Field(ge=1)]
+
+    assert _SMOk(a=5, b=6).b == 6
+
+    # 4. Union declared hitting cached int under same <ref>_<Ge(1)> is still rejected
+    with pytest.raises(TypeError, match=r'_SMUnionHitsInt\.b attaches the constraint'):
+        class _SMUnionHitsInt(SQLModelBase):
+            a: Annotated[int, _HIntRef('f17-b1-uhi'), Field(ge=1), _ToDef()]
+            b: Annotated[str | int, _HUnionRef('f17-b1-uhi'), Field(ge=1)]
+
+
+def test_final17_b2_frozen_deep_value_chain_and_non_null_union_made() -> None:
+    """``_frozen`` snapshots a reference's deep value chain; ``_non_null_union`` preserves ``meaning.made``."""
+    type _NUnion = Annotated[bool | int | None, BeforeValidator(lambda v: v)]
+    type _NInt = Annotated[int | None, BeforeValidator(lambda v: v)]
+
+    class _RebuildNullableInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            _ = handler(source)
+            return core_schema.nullable_schema(core_schema.int_schema())
+
+    class _MutateInnerToInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            d: Any = handler.resolve_ref_schema(s)
+            d['schema']['schema'].clear()
+            d['schema']['schema'].update(core_schema.int_schema())
+            return s
+
+    class _MutateInnerToUnion:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            d: Any = handler.resolve_ref_schema(s)
+            d['schema']['schema'].clear()
+            d['schema']['schema'].update(
+                core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()]),
+            )
+            return s
+
+    # 1. FN: Field b mutating nested defs[_NUnion]['schema']['schema'] to int must not hide Field a's union
+    with pytest.raises(TypeError, match=r'_SMFn\.a attaches the constraint'):
+        class _SMFn(SQLModelBase):
+            a: Annotated[_NUnion, _RebuildNullableInt(), Field(ge=10)]
+            b: Annotated[_NUnion, _MutateInnerToInt()]
+
+    # 2. FP: Field b mutating nested defs[_NInt]['schema']['schema'] to union must not reject pure int|None Field a
+    class _BMFp(BaseModel):
+        a: Annotated[_NInt, _RebuildNullableInt(), Field(ge=10)]
+        b: Annotated[_NInt, _MutateInnerToUnion()]
+
+    assert _BMFp(a=15, b=True).a == 15
+
+    class _SMFp(SQLModelBase):
+        a: Annotated[_NInt, _RebuildNullableInt(), Field(ge=10)]
+        b: Annotated[_NInt, _MutateInnerToUnion()]
+
+    assert _SMFp(a=15, b=True).a == 15
+
+    # 3. _non_null_union preserves meaning.made when ref is replaced with nullable(int) before RebuildNullableInt
+    class _HNullableUnionRef:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(
+                core_schema.union_schema([core_schema.bool_schema(), core_schema.int_schema()]),
+                ref='f17-b2-made',
+            )
+
+    class _HNullableIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(core_schema.int_schema(), ref=self.ref)
+
+    class _ReplaceWithNullableInt:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = handler(source)
+            _ = handler.generate_schema(Annotated[int | None, _HNullableIntRef(self.ref)])
+            return s
+
+    with pytest.raises(TypeError, match=r'_SMMade\.a attaches the constraint'):
+        class _SMMade(SQLModelBase):
+            a: Annotated[
+                bool | int | None,
+                _HNullableUnionRef(),
+                _ReplaceWithNullableInt('f17-b2-made'),
+                _RebuildNullableInt(),
+                Field(ge=10),
+            ]
+
+    # Control: meaning.made is nullable(int), ReN only wraps non-None part -> allowed
+    class _SMMadeOk(SQLModelBase):
+        a: Annotated[
+            int | None,
+            _HNullableIntRef('f17-b2-made-ok'),
+            _ReplaceWithNullableInt('f17-b2-made-ok'),
+            _RebuildNullableInt(),
+            Field(ge=10),
+        ]
+
+    assert _SMMadeOk(a=15).a == 15
+
+    # 4. Self-referential value-chain alias does not recurse infinitely in _frozen
+    type _RecBefore = Annotated['_RecBefore', BeforeValidator(lambda v: v)]  # pyright: ignore[reportInvalidTypeForm]
+
+    class _SMRec(SQLModelBase):
+        x: Annotated[_RecBefore, _RebuildNullableInt(), Field(ge=1)]
+
+    assert _SMRec(x=5).x == 5
+
+
+def test_final17_b3_replacement_ref_after_union_rejected_and_controls() -> None:
+    """A replaced fixed ``ref`` whose definition is ``after(f, union/nullable)`` is caught under ``schemas_only``."""
+    class _HIntRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self.ref)
+
+    class _HAfterRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(lambda v: v, handler(source), ref=self.ref)
+
+    class _HAfterSelfGenUnionRef:
+        def __init__(self, ref: str) -> None:
+            self.ref = ref
+
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: int(v), handler.generate_schema(str | int), ref=self.ref,
+            )
+
+    # 1. FN: replaced with after(f, nullable(int)) -> BaseModel raises bare TypeError on None
+    class _BMNull(BaseModel):
+        a: Annotated[int, _HIntRef('f17-b3-null'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[int | None, _HAfterRef('f17-b3-null')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'ge'"):
+        _ = _BMNull(a=None, b=None)  # pyright: ignore[reportArgumentType]  # testing BaseModel runtime behavior on replaced ref
+
+    with pytest.raises(TypeError, match=r'_SMNull\.a attaches the constraint'):
+        class _SMNull(SQLModelBase):
+            a: Annotated[int, _HIntRef('f17-b3-null'), BeforeValidator(lambda v: v), Field(ge=10)]
+            b: Annotated[int | None, _HAfterRef('f17-b3-null')]
+
+    # 2. FN: replaced with after(f, str | int) + pattern -> BaseModel raises bare TypeError on int
+    class _BMPat(BaseModel):
+        a: Annotated[int, _HIntRef('f17-b3-pat'), BeforeValidator(lambda v: v), PydanticField(pattern='^a')]
+        b: Annotated[str | int, _HAfterRef('f17-b3-pat')]
+
+    with pytest.raises(TypeError, match="Unable to apply constraint 'pattern'"):
+        _ = _BMPat(a=1, b=1)
+
+    with pytest.raises(TypeError, match=r'_SMPat\.a attaches the constraint'):
+        class _SMPat(SQLModelBase):
+            a: Annotated[int, _HIntRef('f17-b3-pat'), BeforeValidator(lambda v: v), PydanticField(pattern='^a')]
+            b: Annotated[str | int, _HAfterRef('f17-b3-pat')]
+
+    # 3. Control: replaced with after(f, int) -> allowed
+    class _SMIntOk(SQLModelBase):
+        a: Annotated[int, _HIntRef('f17-b3-int'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[int, _HAfterRef('f17-b3-int')]
+
+    assert _SMIntOk(a=12, b=3).a == 12
+
+    # 4. Control: replaced with after(f, generate_schema(str | int)) on int -> allowed (self-generated parser)
+    class _SMSelfGenOk(SQLModelBase):
+        a: Annotated[int, _HIntRef('f17-b3-sg'), BeforeValidator(lambda v: v), Field(ge=10)]
+        b: Annotated[int, _HAfterSelfGenUnionRef('f17-b3-sg')]
+
+    assert _SMSelfGenOk(a=12, b=3).a == 12
+
+
+
 
 
 
