@@ -87,6 +87,7 @@ Derivation removes "two places disagree"; the remaining class of bugs is "an inv
 | Using the removed `all_fields_optional` | `TypeError` at class creation, with migration instructions in the message |
 | `partial=True` together with `table=True` | `TypeError` at class creation (`Unset` cannot be stored) |
 | Declaring `oplock_version` in a class body | `TypeError` at class creation (the name is reserved for optimistic locking) |
+| A constraint attached to a union (`Annotated[bool \| int, Field(ge=1)]`, `Annotated[Unset \| int, Field(ge=1)]`) | `TypeError` at class creation (it is unclear which member the constraint applies to; attach it to that member) |
 | `null` for a non-nullable field (PATCH) | 422 at validation, instead of a 500 at the database NOT NULL constraint |
 | A float for a Decimal field | rejected at validation (a float has already lost precision) |
 | Decimal integer digits wider than the column | rejected at validation, not left to the database |

@@ -86,6 +86,27 @@ def validate_list(cls, items: Sequence[Any]) -> list[Self]
 
 **保留字段名**：`oplock_version` 为 `OptimisticLockMixin` 保留，任何 `SQLModelBase` 子类在自己的类体里声明它都会在类创建时抛 `TypeError`。
 
+**联合上的约束**：Pydantic 认识的值约束（`ge` / `le` / `multiple_of` / `max_length` / `pattern` 等）必须挂在它约束的那个成员上，不能挂在联合上。挂在联合上时，Pydantic 分不清它约束的是哪个成员：只能对校验后的值做通用检查，JSON Schema 里也没有标准形式的这条约束（`Annotated[bool | int, Field(ge=10)]` 会拒绝所有 `bool`，并在 `anyOf` 旁边写一个非标准的 `"ge"` 键）。这样声明的字段在类创建时抛 `TypeError`；含未解析前向引用的类在 `model_rebuild()` 时抛，`defer_build=True` 的模型在第一次使用时抛（Pydantic 自己的 schema 错误同样推迟到那时）：
+
+| 注解 | 结果 |
+|---|---|
+| `Annotated[bool \| int, Field(ge=1)]`、`x: int \| float = Field(ge=0)` | `TypeError` |
+| `Annotated[Unset \| int, Field(ge=1)]`、`Annotated[Unset \| int \| None, Field(ge=1)]` | `TypeError`，改写成 `Unset \| Annotated[int, Field(ge=1)]`（与 `partial=True` 生成的形态相同） |
+| `Annotated[int \| None, Field(ge=1)]` | 允许：Pydantic 把约束放到 `int` 上检查 |
+| `Annotated[N, Field(ge=1)]`，其中 `type N = int \| None` | `TypeError`：从别名外面挂的约束，Pydantic 作用于别名的整个 schema，连 `None` 一起 |
+| `Annotated[str \| None, BeforeValidator(f), Field(min_length=1)]` | `TypeError`：校验器把可空 schema 包了一层，后面的约束不再放到 `str` 上。会包住 schema 的自定义类型同理；序列化器、`Tag`、`SerializeAsAny` 不会（检查时实际构造一次 schema 来判断）。把约束放到校验器前面，或挂到成员上 |
+| `Annotated[int \| str, pydantic.Field(union_mode='left_to_right')]` | 允许：`union_mode` 本来就是给联合用的（`sqlmodel.Field` 不接受这个参数） |
+
+上面被拒的两种 `T | None` 写法，不拒的话传 `None` 会在运行时抛裸 `TypeError`。检查跟随 Pydantic 自己的 schema 生成：凡是 Pydantic 把约束作用到联合上的地方都拒绝，也只在这些地方拒绝，包括嵌套位置（`list[Annotated[bool | int, Field(ge=1)]]`）、类型别名（泛型别名按实参代入）、类型变量、`Final[...]`。Pydantic 不为之生成 schema 的位置（`Callable[..., X]`、不透明类型的参数）不检查：那里的约束本来就不会被应用。除字段外，`@computed_field` 的返回类型（连同作用于它的字段序列化器）、额外字段（`extra='allow'` 且标注了 `__pydantic_extra__`）的键和值、`@model_serializer` 的返回类型也会检查；额外字段报为 `__pydantic_extra__`，模型序列化器报它的方法名。字段里用到的 `TypedDict`、dataclass、`NamedTuple`，以及尚未构建的普通 `BaseModel`，是作为该字段的一部分生成的，所以它们的约束也会检查，并报在这个字段上；已构建的普通 `BaseModel` 不检查。校验器不构成例外：即使前面有校验器把联合变成了单一类型，后面的约束照样拒绝——这时请直接声明那个类型，不要声明联合。
+
+**不保证的写法**：这项检查防的是粗心写错。故意用罕见或不寻常的写法，它就可能漏报，也可能误报，结果不作保证。目前已知的这类写法，都出现在自定义的 `__get_pydantic_core_schema__` 里：
+
+- 给返回的 schema 写死一个 `ref`，并在同一个模型里多处使用；后一处会替换前一处引用的定义。
+- 原地改写它拿到的 schema 中决定校验的部分（换掉内层 schema、改类型、改指向的引用），或原地改写解析出的共享定义。只改 `serialization`、`metadata` 这类不影响校验的键（序列化器常这样做）不在此列。
+- 返回用 `handler.generate_schema(...)` 生成的另一个类型的 schema（例如把类型委托给一个别名），同时同一组 metadata 在模型里出现不止一处。Pydantic 会缓存给某个定义套用 metadata 的结果，后一处直接复用前一处做出的那份。
+
+`ref` 在 Pydantic 里是 schema 的唯一标识：请给不同的 schema 不同的 `ref`，并返回新的 schema，而不是改写拿到的那份。漏报时，行为与不做这项检查时相同。
+
 **继承场景**：
 
 - `class XxxBase(SQLModelBase)` — 纯数据模型（不建表），用于 API 输入/输出

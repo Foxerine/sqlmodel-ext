@@ -87,6 +87,27 @@ Since 0.5.0, using `all_fields_optional` raises `TypeError` at class creation. U
 
 **Reserved field name**: `oplock_version` is reserved for `OptimisticLockMixin`; any `SQLModelBase` subclass declaring it in its own class body raises `TypeError` at class creation.
 
+**Constraints on a union**: a value constraint Pydantic knows (`ge` / `le` / `multiple_of` / `max_length` / `pattern` / ...) must be attached to the member it constrains, not to a union. Pydantic cannot tell which member such a constraint is meant for: it checks the validated value generically, and the JSON schema does not carry the constraint in a standard form (`Annotated[bool | int, Field(ge=10)]` rejects every `bool` and puts a non-standard `"ge"` key next to `anyOf`). A field that does so raises `TypeError` at class creation — at `model_rebuild()` when a forward reference was still unresolved, and at first use for a `defer_build=True` model (where Pydantic defers its own schema errors too):
+
+| Annotation | Result |
+|---|---|
+| `Annotated[bool \| int, Field(ge=1)]`, `x: int \| float = Field(ge=0)` | `TypeError` |
+| `Annotated[Unset \| int, Field(ge=1)]`, `Annotated[Unset \| int \| None, Field(ge=1)]` | `TypeError` — write `Unset \| Annotated[int, Field(ge=1)]` (the shape `partial=True` generates) |
+| `Annotated[int \| None, Field(ge=1)]` | allowed: Pydantic checks the constraint on `int` |
+| `Annotated[N, Field(ge=1)]` with `type N = int \| None` | `TypeError`: Pydantic applies a constraint from outside an alias to the alias's schema as a whole, `None` included |
+| `Annotated[str \| None, BeforeValidator(f), Field(min_length=1)]` | `TypeError`: the validator wraps the nullable schema, so the constraint behind it is no longer moved onto `str`. The same holds for a custom type that wraps the schema; serializers, `Tag` and `SerializeAsAny` do not (the check builds the schema to see). Put the constraint in front of the validator or on the member |
+| `Annotated[int \| str, pydantic.Field(union_mode='left_to_right')]` | allowed: `union_mode` is meant for a union (`sqlmodel.Field` does not accept it) |
+
+In the rejected `T | None` cases a `None` value would otherwise fail at runtime with a bare `TypeError`. The check follows Pydantic's own schema generation: a constraint is rejected wherever Pydantic applies it to a union -- nested positions (`list[Annotated[bool | int, Field(ge=1)]]`), type aliases (generic ones with their arguments substituted), type variables, `Final[...]` -- and only there. Positions Pydantic generates no schema for (`Callable[..., X]`, the arguments of an opaque type) are not checked: nothing is applied there. Besides fields, the return type of a `@computed_field` (and of the field serializers of it), the keys and values of extra fields (`extra='allow'` with a `__pydantic_extra__` annotation) and the return type of a `@model_serializer` are checked; extra fields are reported as `__pydantic_extra__`, a model serializer by its name. A `TypedDict`, dataclass or `NamedTuple` used in a field, and a plain `BaseModel` not yet built, are generated as part of the field, so their constraints are checked and reported on that field; a built plain `BaseModel` is not checked. A validator does not exempt a constraint: one behind a validator that turns the union into one type is still rejected — declare that type instead of the union.
+
+**Not covered**: the check guards against careless mistakes, not against deliberately rare or unusual constructs. For those it gives no guarantee: it may miss a constraint on a union, or reject a field wrongly. The ones known so far are in a custom `__get_pydantic_core_schema__`:
+
+- it gives the schema it returns a fixed `ref` used in more than one place of a model, so that a later one replaces the definition an earlier one refers to;
+- it changes in place how a schema it obtained validates (replacing an inner schema, its type, the reference it points to), or a shared definition it resolved. Changing only keys that do not affect validation, such as `serialization` or `metadata` (as serializers do), is not one of these;
+- it returns the schema of another type it generated with `handler.generate_schema(...)` (delegating to an alias, say), while the same metadata appears in more than one place of the model: Pydantic keeps what it made applying metadata to a definition, and a later place reuses what an earlier one made.
+
+In Pydantic a `ref` identifies one schema: give different schemas different `ref`s, and return a new schema rather than changing the one obtained. Where the check misses a constraint, the behavior is the one without the check.
+
 **Inheritance patterns**:
 
 - `class XxxBase(SQLModelBase)` — pure data model (no table), used for API input/output

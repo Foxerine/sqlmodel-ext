@@ -53,6 +53,10 @@ maps to a **real value** for the field (e.g. "clear this column" on write,
 "filter rows where the column IS NULL" on read) -- not on whether the field
 may be left out. Omission is carried by :data:`Unset`.
 
+A constraint goes on ``T``, not on the union: ``Unset | Annotated[int,
+Field(ge=1)]``. ``Annotated[Unset | int, Field(ge=1)]`` raises ``TypeError``
+at class creation (enforced by ``SQLModelBase.__pydantic_on_complete__``).
+
 The order of union members does not change *which* inputs are accepted or
 rejected, but it does change the *order* of entries in
 ``ValidationError.errors()``; do not rely on that order downstream.

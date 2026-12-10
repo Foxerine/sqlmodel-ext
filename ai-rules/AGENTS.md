@@ -93,13 +93,22 @@ class ProductCreate(SQLModelBase):
   `Annotated` carries field-level attributes such as `alias`, put `| None`
   inside: `Annotated[str | None, Field(alias='x')]`. The form
   `Annotated[str, Field(alias='x')] | None` silently drops the alias.
+- Attach a constraint to the member it constrains, never to a union:
+  `Unset | Annotated[int, Field(ge=1)]`, `bool | Annotated[int, Field(ge=1)]`.
+  `Annotated[bool | int, Field(ge=1)]` and `Annotated[Unset | int, Field(ge=1)]`
+  raise `TypeError` at class creation. Only a `T | None` written out in the
+  annotation may carry it outside, and only in front of validators: not from
+  outside a type alias of the union, not behind a `BeforeValidator` & co.
+  If a validator turns a union into one type, declare that type instead.
 
 ```python
 # DO
 title = raw_title[:max_length_of(Str64)]
+speech_rate: Unset | Annotated[float, Field(ge=0.5, le=2.0)] = Unset
 # DON'T
 MAX_TITLE = 64
 title = raw_title[:MAX_TITLE]
+speech_rate: Annotated[Unset | float, Field(ge=0.5, le=2.0)] = Unset   # TypeError
 ```
 
 ## 3. PATCH = `partial=True` + `Unset` (the three states)
