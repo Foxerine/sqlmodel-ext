@@ -1463,9 +1463,7 @@ with warnings.catch_warnings():
             """
             if first is second:
                 return True
-            if (first_made := self._definition_made(first)) is None or (second_made := self._definition_made(second)) is None:
-                return False
-            if first_made[0] != second_made[0] or not self._made_alike(first_made[1], second_made[1]):
+            if not self._same_definition(first, second):
                 return False
             if first['type'] == 'definition-ref' and second['type'] == 'definition-ref':
                 return self._made_alike(first, second)
@@ -1474,6 +1472,18 @@ with warnings.catch_warnings():
                 for reference in (first, second)
                 if reference['type'] == 'definition-ref'
             )
+
+        def _same_definition(self, first: pydantic_core_schema.CoreSchema, second: pydantic_core_schema.CoreSchema) -> bool:
+            """
+            Whether two schemas stand for the same definition (``_definition_made``), made alike where each was first used.
+
+            The same alias in two places, not a definition one hook gave a fixed
+            ``ref`` and another refers to by name. How each reference was made
+            itself is not asked (``_same_input`` does).
+            """
+            if (first_made := self._definition_made(first)) is None or (second_made := self._definition_made(second)) is None:
+                return False
+            return first_made[0] == second_made[0] and self._made_alike(first_made[1], second_made[1])
 
         def _definition_made(self, schema: pydantic_core_schema.CoreSchema) -> tuple[str, pydantic_core_schema.CoreSchema] | None:
             """
@@ -1700,10 +1710,20 @@ with warnings.catch_warnings():
                     derivation.below_nullable and not self._keeps_none(schema, frozenset(), own=schema)
                 )
                 if derivation.elsewhere:
-                    # Made in an earlier place, returned here for what the constraint is attached to here.
+                    # Made in an earlier place, returned here for what the constraint is attached to here: judged as
+                    # what it is attached to here. What it validates by the schemas alone, unless it was made out of
+                    # the same definition as that stands for (``_same_definition``: a hook's reference to an alias in
+                    # two places), which judging it here covers.
                     return any(
                         self._stands_for_union(here, followed, non_null=made_non_null) for here in derivation.here
-                    ) or self._validates_union(schema, followed, non_null=non_null)
+                    ) or (
+                        not all(
+                            self._same_definition(source, here)
+                            for source in derivation.made_from
+                            for here in derivation.here
+                        )
+                        and self._validates_union(schema, followed, non_null=non_null)
+                    )
                 if derivation.declared is not None:
                     if (key := (id(schema), made_non_null)) not in self._declared_unions:
                         self._declared_unions[key] = self._generates_union(derivation.declared, made_non_null)
