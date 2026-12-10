@@ -1263,6 +1263,9 @@ with warnings.catch_warnings():
                     self._observe(schema)
                 if not self._made_of(result, schema):
                     self._kept[id(result)] = subject
+                else:
+                    # Kept for an earlier input in this place (another member of a tuple, say): not this one's.
+                    _ = self._kept.pop(id(result), None)
                 if application is not None:
                     self._applications.append(self._applications[application]._replace(schema=self._copied(result)))
                 return result
