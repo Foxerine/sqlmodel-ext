@@ -6993,6 +6993,7 @@ def test_final16_r2_supplemental_guards() -> None:
             def s(self) -> Annotated[bool | int, Field(ge=1)]:
                 return 1
 
+
     with pytest.raises(TypeError, match=r'_SMOrd2\.c attaches the constraint'):
         class _SMOrd2(SQLModelBase):
             model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(extra='allow')
@@ -7008,6 +7009,7 @@ def test_final16_r2_supplemental_guards() -> None:
             def s(self) -> Annotated[bool | int, Field(ge=1)]:
                 return 1
 
+
     with pytest.raises(TypeError, match=r'_SMOrd3\.__pydantic_extra__ attaches the constraint'):
         class _SMOrd3(SQLModelBase):
             model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(extra='allow')
@@ -7017,6 +7019,176 @@ def test_final16_r2_supplemental_guards() -> None:
             @model_serializer
             def s(self) -> Annotated[bool | int, Field(ge=1)]:
                 return 1
+
+
+def test_final16_r3_b1_custom_get_pydantic_core_schema_on_model() -> None:
+    """R3-B1: SQLModelBase overriding __get_pydantic_core_schema__ (no outer ref or custom outer ref) must work like BaseModel."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    class _UseRefOnly:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.definition_reference_schema(self._ref)
+
+    # 1. Custom __get_pydantic_core_schema__ wrapping handler(source) without outer ref must not raise RuntimeError
+    class _BMCustom(BaseModel):
+        x: int = 1
+
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler(source))
+
+    assert _BMCustom(x=2).x == 2
+
+    class _SMCustom(SQLModelBase):
+        x: int = 1
+
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler(source))
+
+    assert _SMCustom(x=2).x == 2
+
+    # 2. Custom __get_pydantic_core_schema__ with custom outer ref + self-ref must still guard model_type_ref
+    class _BMCustomRef(BaseModel):
+        z: Annotated[int, _MakeIntRef('f16-r3-cr')]
+        children: list['_BMCustomRef'] = []
+        a: Annotated[int, _UseRefOnly('f16-r3-cr'), Field(ge=1)]
+        b: Annotated[int, _MakeUnionRef('f16-r3-cr')]
+
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler(source), ref='f16-r3-custom-outer')
+
+    assert _BMCustomRef.model_validate({'z': 1, 'a': 5, 'b': 'xyz'}).a == 5
+    with pytest.raises(ValidationError):
+        _ = _BMCustomRef.model_validate({'z': 1, 'a': 'abc', 'b': 'xyz'})
+
+    class _SMCustomRef(SQLModelBase):
+        z: Annotated[int, _MakeIntRef('f16-r3-cr')]
+        children: list['_SMCustomRef'] = []
+        a: Annotated[int, _UseRefOnly('f16-r3-cr'), Field(ge=1)]
+        b: Annotated[int, _MakeUnionRef('f16-r3-cr')]
+
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_before_validator_function(lambda v: v, handler(source), ref='f16-r3-custom-outer')
+
+    assert _SMCustomRef.model_validate({'z': 1, 'a': 5, 'b': 'xyz'}).a == 5
+
+
+def test_final16_r3_inside_mutual_rebuild_and_inheritance_guards() -> None:
+    """R3 passing guards for _inside: mutual recursion A<->B, model_rebuild self-ref, subclass referencing parent."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    class _UseRefOnly:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.definition_reference_schema(self._ref)
+
+    # 1. Mutually recursive A <-> B: FP and FN both match BaseModel
+    class _MutAOk(SQLModelBase):
+        b: '_MutBOk | None' = None
+
+    class _MutBOk(SQLModelBase):
+        z: Annotated[int, _MakeIntRef('f16-r3-mut-ok')]
+        a: _MutAOk | None = None
+        x: Annotated[int, _UseRefOnly('f16-r3-mut-ok'), Field(ge=1)]
+        u: Annotated[int, _MakeUnionRef('f16-r3-mut-ok')]
+
+    _ = _MutAOk.model_rebuild()
+    assert _MutBOk.model_validate({'z': 1, 'x': 5, 'u': 's'}).x == 5
+
+    class _MutABad(SQLModelBase):
+        b: '_MutBBad | None' = None
+
+    with pytest.raises(TypeError, match=r'_MutBBad\.x attaches the constraint'):
+        class _MutBBad(SQLModelBase):
+            z: Annotated[int, _MakeUnionRef('f16-r3-mut-bad')]
+            a: _MutABad | None = None
+            x: Annotated[int, _UseRefOnly('f16-r3-mut-bad'), Field(ge=1)]
+            u: Annotated[int, _MakeIntRef('f16-r3-mut-bad')]
+
+    # 2. Self-referencing model_rebuild: FP allowed, FN rejected
+    class _RebOk(SQLModelBase):
+        z: Annotated[int, _MakeIntRef('f16-r3-reb-ok')]
+        children: list['_RebOk'] = []
+        a: Annotated[int, _UseRefOnly('f16-r3-reb-ok'), Field(ge=1)]
+        b: '_RebUnionAlias'
+
+    _RebUnionAlias = Annotated[int, _MakeUnionRef('f16-r3-reb-ok')]
+    _ = _RebOk.model_rebuild()
+    assert _RebOk.model_validate({'z': 1, 'a': 5, 'b': 's'}).a == 5
+
+    class _RebBad(SQLModelBase):
+        z: Annotated[int, _MakeUnionRef('f16-r3-reb-bad')]
+        children: list['_RebBad'] = []
+        a: Annotated[int, _UseRefOnly('f16-r3-reb-bad'), Field(ge=1)]
+        b: '_RebIntAlias'
+
+    _RebIntAlias = Annotated[int, _MakeIntRef('f16-r3-reb-bad')]
+    with pytest.raises(TypeError, match=r'_RebBad\.a attaches the constraint'):
+        _ = _RebBad.model_rebuild()
+    assert _RebBad.__pydantic_complete__ is False
+
+    # 3. Subclass referencing parent class as field type
+    class _ParentRef(SQLModelBase):
+        p: int = 1
+
+    class _ChildRef(_ParentRef):
+        parent: _ParentRef | None = None
+        self_ref: '_ChildRef | None' = None
+
+    assert _ChildRef(parent=_ParentRef(p=2), self_ref=_ChildRef()).p == 1
+
 
 
 
