@@ -8289,4 +8289,184 @@ def test_final18_r2_keeps_none_here_and_normal_guards() -> None:
     assert inst.b is None and inst.c == 5 and inst.d == 1000
 
 
+def test_final19_b1_normal_type_alias_custom_hook_not_false_positive() -> None:
+    """B1: normal PEP 695 ``type`` alias wrapping a single-type custom ``Annotated`` hook must not be falsely rejected."""
+    class _CoerceNoneToZero:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: 0 if v is None else v,
+                core_schema.nullable_schema(handler(source)),
+            )
+
+        def __get_pydantic_json_schema__(
+            self, cs: core_schema.CoreSchema, handler: GetJsonSchemaHandler,
+        ) -> JsonSchemaValue:
+            return {'type': 'integer'}
+
+    class _ParseStrOrInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: int(v),
+                core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()]),
+            )
+
+    class _ParseViaSingleGen:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                lambda v: int(v),
+                handler.generate_schema(str | int),
+            )
+
+    type _ZeroIfNone = Annotated[int, _CoerceNoneToZero()]
+    type _ParsedInt = Annotated[int, _ParseStrOrInt()]
+    type _GenInt = Annotated[int, _ParseViaSingleGen()]
+
+    # Controls: inline usage works identically on BaseModel and SQLModelBase
+    class _BMInline(BaseModel):
+        a: Annotated[int, _CoerceNoneToZero(), Field(ge=1)]
+        b: Annotated[int, _ParseStrOrInt(), Field(ge=1)]
+
+    assert _BMInline(a=5, b='5').a == 5  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValidationError):
+        _ = _BMInline(a=None, b=5)  # pyright: ignore[reportArgumentType]
+
+    class _SMInline(SQLModelBase):
+        a: Annotated[int, _CoerceNoneToZero(), Field(ge=1)]
+        b: Annotated[int, _ParseStrOrInt(), Field(ge=1)]
+
+    assert _SMInline.model_validate({'a': 5, 'b': '5'}).a == 5
+
+    # B1-a: normal PEP 695 alias directly constrained (no fixed ref, no mutation, no cache hit)
+    class _BMDirectAlias(BaseModel):
+        a: _ZeroIfNone = Field(ge=1)
+
+    assert _BMDirectAlias(a=5).a == 5
+    with pytest.raises(ValidationError):
+        _ = _BMDirectAlias.model_validate({'a': None})
+
+    class _SMDirectAlias(SQLModelBase):
+        a: _ZeroIfNone = Field(ge=1)
+
+    assert _SMDirectAlias(a=5).a == 5
+    with pytest.raises(ValidationError):
+        _ = _SMDirectAlias.model_validate({'a': None})
+
+    # B1-b: normal PEP 695 alias behind AfterValidator (triggers both L1492 and L1477 live-ref check)
+    class _SMAliasAfter(SQLModelBase):
+        a: Annotated[_ZeroIfNone, AfterValidator(lambda v: v), Field(ge=1)]
+
+    assert _SMAliasAfter(a=5).a == 5
+
+    # B1-c: ByteSize-style after(union([int, str])) Annotated hook wrapped in a normal PEP 695 alias
+    class _SMParsedAlias(SQLModelBase):
+        a: Annotated[_ParsedInt, Field(ge=1)]
+
+    assert _SMParsedAlias.model_validate({'a': '5'}).a == 5
+
+    # B1-d: handler.generate_schema(str | int) alias with Strict(strict=None) + Field(ge=1) in a single field
+    class _SMGenStrictNone(SQLModelBase):
+        a: Annotated[_GenInt, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    assert _SMGenStrictNone.model_validate({'a': '5'}).a == 5
+
+
+def test_final19_supplemental_normal_guards() -> None:
+    """Supplemental normal-pattern guards: SkipValidation, AllowInfNan, StringConstraints, serializers, GroupedMetadata, table cleanup."""
+    # 1. SkipValidation on union / nullable + constraint rejected; single type allowed
+    with pytest.raises(TypeError, match=r'_SMSkipUnion\.x attaches the constraint'):
+        class _SMSkipUnion(SQLModelBase):
+            x: Annotated[SkipValidation[bool | int], Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SMSkipOpt\.x attaches the constraint'):
+        class _SMSkipOpt(SQLModelBase):
+            x: Annotated[SkipValidation[int | None], Field(ge=1)]
+
+    class _SMSkipInt(SQLModelBase):
+        x: Annotated[SkipValidation[int], Field(ge=1)]
+
+    assert _SMSkipInt(x=5).x == 5
+
+    # 2. AllowInfNan / StringConstraints on union rejected, on T | None allowed
+    with pytest.raises(TypeError, match=r'_SMInfNanUnion\.x attaches the constraint'):
+        class _SMInfNanUnion(SQLModelBase):
+            x: Annotated[float | str, AllowInfNan(False)]
+
+    with pytest.raises(TypeError, match=r'_SMStrConstUnion\.x attaches the constraint'):
+        class _SMStrConstUnion(SQLModelBase):
+            x: Annotated[str | int, StringConstraints(strip_whitespace=True)]
+
+    class _SMOptMiscOk(SQLModelBase):
+        a: Annotated[float | None, AllowInfNan(False), Field(ge=1)] = None
+        b: Annotated[str | None, StringConstraints(strip_whitespace=True), Field(min_length=1)] = None
+
+    assert _SMOptMiscOk().a is None
+
+    # 3. Serializer return_type with constrained union rejected; metadata/serialization-only hooks on T | None allowed
+    with pytest.raises(TypeError, match=r'_SMPlainSerBadRet\.x attaches the constraint'):
+        class _SMPlainSerBadRet(SQLModelBase):
+            x: Annotated[int, PlainSerializer(lambda v: v, return_type=Annotated[bool | int, Field(ge=1)])]
+
+    with pytest.raises(TypeError, match=r'_SMWrapSerBadRet\.x attaches the constraint'):
+        class _SMWrapSerBadRet(SQLModelBase):
+            x: Annotated[int, WrapSerializer(lambda v, h: h(v), return_type=Annotated[bool | int, Field(ge=1)])]
+
+    class _CopySerHook:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = copy.copy(handler(source))
+            s['serialization'] = core_schema.plain_serializer_function_ser_schema(lambda v: v)
+            return s
+
+    class _CopyMetaHook:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            s = copy.copy(handler(source))
+            s['metadata'] = {**s.get('metadata', {}), 'f19_tag': True}
+            return s
+
+    class _SMSerMetaOptOk(SQLModelBase):
+        a: Annotated[int | None, _CopySerHook(), Field(ge=1)] = None
+        b: Annotated[int | None, _CopyMetaHook(), Field(ge=1)] = None
+
+    assert _SMSerMetaOptOk().a is None and _SMSerMetaOptOk(a=2, b=3).b == 3
+
+    # 4. GroupedMetadata yielding a Pydantic Field with constraint rejected
+    class _GroupField(at.GroupedMetadata):
+        @typing.override
+        def __iter__(self) -> Iterator[Any]:
+            yield PydanticField(ge=1)
+
+    with pytest.raises(TypeError, match=r'_SMGroupField\.x attaches the constraint'):
+        class _SMGroupField(SQLModelBase):
+            x: Annotated[bool | int, _GroupField()]
+
+    # 5. Rejected table=True class does not leak into SQLModel.metadata.tables; defer_build=True rejects repeatedly
+    tables_before = set(SQLModel.metadata.tables)
+    with pytest.raises(TypeError, match=r'_SMBadTableLeak\.x attaches the constraint'):
+        class _SMBadTableLeak(SQLModelBase, table=True, table_name='f19_bad_table_no_leak'):
+            id: int | None = Field(default=None, primary_key=True)
+            x: Annotated[bool | int, Field(ge=1)] = Field(sa_type=JSON)
+
+    assert set(SQLModel.metadata.tables) == tables_before
+
+    class _SMDeferredBadTable(SQLModelBase, table=True, table_name='f19_deferred_bad_table'):
+        model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=True)
+        id: int | None = Field(default=None, primary_key=True)
+        x: Annotated[bool | int, Field(ge=1)] = Field(sa_type=JSON)
+
+    for _ in range(2):
+        with pytest.raises(TypeError, match=r'_SMDeferredBadTable\.x attaches the constraint'):
+            _ = _SMDeferredBadTable.model_validate({'x': 5})
+        assert _SMDeferredBadTable.__pydantic_complete__ is False
+
+
+
 
