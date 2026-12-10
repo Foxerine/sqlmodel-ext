@@ -9532,6 +9532,116 @@ def test_final20_r5_same_place_deep_chain_and_mixed_tuple_guards() -> None:
             pair: tuple[ok_d, bad_d]  # pyright: ignore[reportInvalidTypeForm]
 
 
+def test_final20_r6_same_field_alternating_containers() -> None:
+    """Alternating same/diff cache hits across tuple, dict, TypedDict, and dataclass inside one field."""
+    type _PlainInt = int
+    type _PlainStr = str
+
+    class _DelegateToPlainInt:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_PlainInt)
+
+    class _DelegateToPlainStr:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_PlainStr)
+
+    diff_i = Annotated[bool | int, _DelegateToPlainInt(), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+    same_i = Annotated[_PlainInt, Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+    diff_i_bad = Annotated[bool | int, _DelegateToPlainInt(), Strict(strict=None), Field(ge=1)]  # pyright: ignore[reportArgumentType]
+    diff_s = Annotated[int | str, _DelegateToPlainStr(), Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+    same_s = Annotated[_PlainStr, Strict(strict=None), Field(min_length=1)]  # pyright: ignore[reportArgumentType]
+
+    class _TD(TypedDict):
+        u: diff_i  # pyright: ignore[reportInvalidTypeForm]
+        v: same_i  # pyright: ignore[reportInvalidTypeForm]
+        w: diff_i  # pyright: ignore[reportInvalidTypeForm]
+
+    @dataclasses.dataclass
+    class _DC:
+        u: same_i  # pyright: ignore[reportInvalidTypeForm]
+        v: diff_i  # pyright: ignore[reportInvalidTypeForm]
+        w: same_i  # pyright: ignore[reportInvalidTypeForm]
+
+    class _BMOk(BaseModel):
+        a: Annotated[_PlainInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        s: Annotated[_PlainStr, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        t: tuple[same_i, diff_i, same_i]  # pyright: ignore[reportInvalidTypeForm]
+        d: dict[diff_s, same_s]  # pyright: ignore[reportInvalidTypeForm]
+        td: _TD
+        dc: _DC
+
+    payload = {
+        'a': 1, 's': 'x',
+        't': (2, True, 3),
+        'd': {'k': 'v'},
+        'td': {'u': False, 'v': 4, 'w': True},
+        'dc': {'u': 5, 'v': True, 'w': 6},
+    }
+    assert _BMOk.model_validate(payload).t == (2, 1, 3)
+
+    class _SMOk(SQLModelBase):
+        a: Annotated[_PlainInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        s: Annotated[_PlainStr, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+        t: tuple[same_i, diff_i, same_i]  # pyright: ignore[reportInvalidTypeForm]
+        d: dict[diff_s, same_s]  # pyright: ignore[reportInvalidTypeForm]
+        td: _TD
+        dc: _DC
+
+    inst = _SMOk.model_validate(payload)
+    assert inst.t == (2, 1, 3) and inst.d == {'k': 'v'} and inst.td['v'] == 4 and inst.dc.w == 6
+
+    with pytest.raises(TypeError, match=r'_SMAltBad\.t attaches the constraint'):
+        class _SMAltBad(SQLModelBase):
+            a: Annotated[_PlainInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            t: tuple[diff_i, same_i, diff_i_bad]  # pyright: ignore[reportInvalidTypeForm]
+
+
+def test_final20_r6_b1_serializer_return_type_does_not_clobber_kept() -> None:
+    """R6-B1: ``PlainSerializer(return_type=...)`` hitting the same cached definition must not pop or overwrite ``_kept`` for the outer ``nullable`` schema."""
+    type _PlainInt = int
+
+    class _DelegateToPlain:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(_PlainInt)
+
+    class _DelegateToNullablePlain:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.nullable_schema(handler.generate_schema(_PlainInt))
+
+    ser_pop = PlainSerializer(lambda v: v, return_type=Annotated[_PlainInt, Strict(strict=None)])  # pyright: ignore[reportArgumentType]
+    ser_overwrite = PlainSerializer(lambda v: v, return_type=Annotated[int, _DelegateToPlain(), Strict(strict=None)])  # pyright: ignore[reportArgumentType]
+
+    # Controls: standalone (no cache warmup) rejects Q3 with both serializers
+    with pytest.raises(TypeError, match=r'_SMAloneSerPop\.b attaches the constraint'):
+        class _SMAloneSerPop(SQLModelBase):
+            b: Annotated[bool | int | None, _DelegateToNullablePlain(), Strict(strict=None), ser_pop, Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r'_SMAloneSerOver\.b attaches the constraint'):
+        class _SMAloneSerOver(SQLModelBase):
+            b: Annotated[bool | int | None, _DelegateToNullablePlain(), Strict(strict=None), ser_overwrite, Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # 1. return_type triggers _made_of == True and pops _kept[id(d1)] before Field(ge=1) sees d1
+    with pytest.raises(TypeError, match=r'_SMCacheSerPop\.b attaches the constraint'):
+        class _SMCacheSerPop(SQLModelBase):
+            a: Annotated[_PlainInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[bool | int | None, _DelegateToNullablePlain(), Strict(strict=None), ser_pop, Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+    # 2. return_type triggers _made_of == False and overwrites _kept[id(d1)] with int before Field(ge=1) sees d1
+    with pytest.raises(TypeError, match=r'_SMCacheSerOver\.b attaches the constraint'):
+        class _SMCacheSerOver(SQLModelBase):
+            a: Annotated[_PlainInt, Strict(strict=None)]  # pyright: ignore[reportArgumentType]
+            b: Annotated[bool | int | None, _DelegateToNullablePlain(), Strict(strict=None), ser_overwrite, Field(ge=1)]  # pyright: ignore[reportArgumentType]
+
+
+
 
 
 
