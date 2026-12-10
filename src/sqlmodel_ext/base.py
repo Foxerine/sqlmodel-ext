@@ -926,6 +926,8 @@ with warnings.catch_warnings():
             self._probes: dict[int, tuple[Self, pydantic_core_schema.CoreSchema] | None] = {}
             """``_probed`` results by the hook's ``_Declared``."""
             self._declared_unions: dict[tuple[int, bool], bool] = {}
+            self._none_kept: dict[tuple[int, frozenset[str], int | None], bool] = {}
+            """``_keeps_none`` answers, asked only once every place is generated."""
             """``_generates_union`` results by the derivation's schema, so that each is generated once."""
             self._probing: bool = False
             """Set on the generator ``_generates_union`` makes, which does not probe in turn."""
@@ -1112,6 +1114,9 @@ with warnings.catch_warnings():
                 check_unsupported_field_info_attributes: bool = True,
         ) -> pydantic_core_schema.CoreSchema:
             """Pydantic's, recording a known constraint with the schema it is applied to."""
+            # A definition Pydantic returned from what it keeps, met again in this place without a reference to it
+            # (inside a ``nullable``, where Pydantic puts what it returned as it is): recorded as a copy kept here.
+            subject = self._copied(schema) if id(schema) in self._kept else schema
             application = None
             if (
                 not isinstance(metadata, FieldInfo)
@@ -1119,7 +1124,7 @@ with warnings.catch_warnings():
                 and (names := _known_constraints([metadata]))
             ):
                 application = len(self._applications)
-                self._applications.append(_ConstraintApplication(schema, names, self._sources[-1] if self._sources else None))
+                self._applications.append(_ConstraintApplication(subject, names, self._sources[-1] if self._sources else None))
             target = self.defs.get_schema_from_ref(schema['schema_ref']) if schema['type'] == 'definition-ref' else None
             # ``False``: Pydantic has emitted these warnings when it generated the field.
             result = super()._apply_single_annotation(schema, metadata, False)
@@ -1134,7 +1139,7 @@ with warnings.catch_warnings():
                 # is used, as when Pydantic does apply the metadata below.
                 if schema['type'] == 'definition-ref':
                     self._observe(schema)
-                self._kept[id(result)] = schema
+                self._kept[id(result)] = subject
                 if application is not None:
                     self._applications.append(self._applications[application]._replace(schema=self._copied(result)))
                 return result
@@ -1147,7 +1152,7 @@ with warnings.catch_warnings():
                     if (meaning := self._meaning(schema)) is not None:
                         self._meanings[id(schema)] = meaning._replace(validated=self._copied(target))
                 if result['type'] not in _UNION_SCHEMA_TYPES:
-                    self._derivations[id(result)] = _Derivation(result, (schema,), below_nullable=False, declared=None)
+                    self._derivations[id(result)] = _Derivation(result, (subject,), below_nullable=False, declared=None)
             return result
 
         @typing.override
@@ -1422,7 +1427,9 @@ with warnings.catch_warnings():
             """
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
-                made_non_null = non_null or (derivation.below_nullable and not self._keeps_none(schema, frozenset()))
+                made_non_null = non_null or (
+                    derivation.below_nullable and not self._keeps_none(schema, frozenset(), own=schema)
+                )
                 if derivation.elsewhere:
                     # Made in an earlier place, returned here for what the constraint is attached to here.
                     return any(
@@ -1508,13 +1515,17 @@ with warnings.catch_warnings():
                 return False
             derivation = self._derivations.get(id(schema))
             if derivation is not None and derivation.schema is schema:
-                made_non_null = non_null or (derivation.below_nullable and not self._keeps_none(schema, frozenset()))
-                if derivation.chosen:
-                    chosen = chosen | {id(part) for part in derivation.chosen}
-                return any(
-                    self._validates_union(child, followed, non_null=made_non_null, chosen=chosen)
-                    for child in _value_children(schema)
+                made_non_null = non_null or (
+                    derivation.below_nullable and not self._keeps_none(schema, frozenset(), own=schema)
                 )
+                inner_chosen = chosen | {id(part) for part in derivation.chosen} if derivation.chosen else chosen
+                if any(
+                    self._validates_union(child, followed, non_null=made_non_null, chosen=inner_chosen)
+                    for child in _value_children(schema)
+                ):
+                    return True
+                # The schema itself as well: a reference (to the definition it validates with), or changed in place
+                # into a union since.
             if non_null and schema['type'] == 'nullable':
                 inside = next(node for node in _value_schemas(schema['schema']) if node['type'] != 'nullable')
                 return self._validates_union(inside, followed, chosen=chosen)
@@ -1528,20 +1539,41 @@ with warnings.catch_warnings():
                 return self._validates_union(inner, followed, non_null=non_null, chosen=chosen)
             return schema['type'] in _UNION_SCHEMA_TYPES
 
-        def _keeps_none(self, schema: pydantic_core_schema.CoreSchema, followed: frozenset[str]) -> bool:
+        def _keeps_none(
+                self,
+                schema: pydantic_core_schema.CoreSchema,
+                followed: frozenset[str],
+                *,
+                own: pydantic_core_schema.CoreSchema | None = None,
+        ) -> bool:
             """
             Whether ``None`` may come out of what ``schema`` hands the value to (``_value_schemas``), references followed.
 
-            A hook's schema below its own outer ``nullable`` that hands the
-            value on to a ``nullable`` -- what it obtained, a copy of it, a
-            definition of ``T | None`` -- lets ``None`` through to the
+            A hook's schema (``own``) below its own outer ``nullable`` that
+            hands the value on to a ``nullable`` -- what it obtained, a copy of
+            it, a definition of ``T | None`` -- lets ``None`` through to the
             constraint; so does one that hands it on to another hook's schema
             made out of what lets ``None`` through, unless that one is itself
             the non-``None`` part (below its own ``nullable``, ``None`` kept out):
-            ``PlainValidator`` on ``int | None`` returns ``None``. Judged as the
-            model is complete: the definitions are all there, and the schema is
-            the one the constraint applies to.
+            ``PlainValidator`` on ``int | None`` returns ``None``, inside an alias
+            as well. What another place made, met here (``_Derivation.elsewhere``),
+            was made out of what it was made of there and applied to ``here``:
+            both count. Judged as the model is complete: the definitions are all
+            there, and the schema is the one the constraint applies to: once
+            asked, the answer does not change (``_none_kept``).
             """
+            key = (id(schema), followed, None if own is None else id(own))
+            if (kept := self._none_kept.get(key)) is None:
+                kept = self._none_kept[key] = self._lets_none_out(schema, followed, own)
+            return kept
+
+        def _lets_none_out(
+                self,
+                schema: pydantic_core_schema.CoreSchema,
+                followed: frozenset[str],
+                own: pydantic_core_schema.CoreSchema | None,
+        ) -> bool:
+            """``_keeps_none``, not remembered."""
             for node in _value_schemas(schema):
                 if node['type'] == 'nullable':
                     return True
@@ -1554,13 +1586,15 @@ with warnings.catch_warnings():
                     return True
                 derivation = self._derivations.get(id(node))
                 if (
-                    node is not schema
+                    node is not own
                     and derivation is not None
                     and derivation.schema is node
-                    and not (derivation.below_nullable and not self._keeps_none(node, followed))
+                    and not (derivation.below_nullable and not self._keeps_none(node, followed, own=node))
                     and (
                         (derivation.declared is not None and self._declared_keeps_none(derivation.declared))
-                        or any(self._keeps_none(made_from, followed) for made_from in derivation.made_from)
+                        or any(
+                            self._keeps_none(source, followed) for source in (*derivation.made_from, *derivation.here)
+                        )
                     )
                 ):
                     return True
