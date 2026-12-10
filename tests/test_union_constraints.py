@@ -9648,6 +9648,144 @@ def test_final20_r6_b1_serializer_return_type_does_not_clobber_kept() -> None:
             b: Annotated[bool | int | None, _DelegateToNullablePlain(), Strict(strict=None), ser_overwrite, Field(ge=1)]  # pyright: ignore[reportArgumentType]
 
 
+def test_final21_normal_breadth_guards() -> None:
+    """Normal-code breadth: library aliases, built-in Pydantic types, built pydantic dataclass, chained PEP 695 aliases, and table inheritance/cleanup."""
+    from sqlmodel_ext import field_types as ft
+    from sqlmodel_ext.field_types.dialects.postgresql.array import Array
+
+    # 1. Representative sqlmodel_ext field_types aliases + partial=True + outer constraint on Optional* Decimal
+    class _FTModel(SQLModelBase):
+        s: ft.NonEmptyStrippedStr64 | None = None
+        u_s: Unset | ft.Str64 = Unset
+        big: ft.PositiveBigInt | None = None
+        dec: ft.NonNegativeWriteDecimal38_18 | None = None
+        opt_dec: ft.OptionalNonNegativeDecimal38_18
+        url: ft.SafeHttpUrl | None = None
+        ip: ft.IPAddress | None = None
+        cip: ft.ClientIPAddress | None = None
+        fp: ft.FilePathType | None = None
+        items: ft.List10[ft.Str64] | None = None
+        arr: Array[str, 10] | None = None  # pyright: ignore[reportInvalidTypeArguments]
+
+    class _FTUpdate(_FTModel, partial=True):
+        pass
+
+    assert _FTUpdate().model_dump() == {}
+
+    with pytest.raises(TypeError, match=r'_OptDecOuter\.a attaches the constraint'):
+        class _OptDecOuter(SQLModelBase):
+            a: Annotated[ft.OptionalNonNegativeDecimal38_18, Field(le=Decimal('100'))] = None
+
+    # 2. Standard Pydantic types + json_schema_input_type + serializer return types
+    class _BuiltinsOk(SQLModelBase):
+        sec: Annotated[SecretStr | None, Field(min_length=3)] = None
+        bs: Annotated[ByteSize | None, Field(ge=0)] = None
+        js_int: Annotated[Json[int] | None, Field(ge=1)] = None
+        ff: Annotated[list[int] | None, FailFast(), Field(min_length=1)] = None
+        fin: Annotated[float | None, AllowInfNan(False), Field(ge=0.0)] = None
+        bv: Annotated[int, BeforeValidator(lambda v: int(v), json_schema_input_type=int | str), Field(ge=1)] = 1
+        pv: Annotated[int, PlainValidator(lambda v: int(v), json_schema_input_type=int | str), Field(ge=1)] = 1
+        ps: Annotated[str | None, PlainSerializer(lambda v: v, return_type=str | None), Field(min_length=1)] = None
+        wj: Annotated[str | None, WithJsonSchema({'type': 'string'}), Field(min_length=1)] = None
+        iv: Annotated[int | None, at.Interval(ge=1, le=10)] = None
+
+    assert _BuiltinsOk().bv == 1
+
+    with pytest.raises(TypeError, match=r'_JsonUnion\.x attaches the constraint'):
+        class _JsonUnion(SQLModelBase):
+            x: Annotated[Json[bool | int], Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_JsonNullable\.x attaches the constraint'):
+        class _JsonNullable(SQLModelBase):
+            x: Annotated[Json[int | None], Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SkipValUnion\.x attaches the constraint'):
+        class _SkipValUnion(SQLModelBase):
+            x: Annotated[bool | int, SkipValidation, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_BadFieldSer\.x attaches the constraint'):
+        class _BadFieldSer(SQLModelBase):
+            x: int
+
+            @field_serializer('x')
+            def ser_x(self, v: int) -> Annotated[bool | int, Field(ge=1)]:
+                return v
+
+    # 3. Built pydantic dataclass sharing a PEP 695 union alias must not mask parent violation
+    type _SharedUnion = bool | int
+
+    @pydantic.dataclasses.dataclass
+    class _BuiltDC:
+        u: _SharedUnion = 1
+
+    with pytest.raises(TypeError, match=r'_HostWithBuiltDC\.bad attaches the constraint'):
+        class _HostWithBuiltDC(SQLModelBase):
+            dc: _BuiltDC
+            bad: Annotated[_SharedUnion, Field(ge=1)]
+
+    # 4. Chained PEP 695 aliases across fields and | None
+    type _BaseInt = Annotated[int, AfterValidator(lambda v: v)]
+    type _PosInt = Annotated[_BaseInt, Field(ge=1)]
+
+    class _ChainedOk(SQLModelBase):
+        a: Annotated[_PosInt, Field(le=10)]
+        b: Annotated[_PosInt, Field(le=10)]
+        c: Annotated[_PosInt | None, Field(le=10)] = None
+
+    assert _ChainedOk(a=5, b=6, c=None).c is None
+
+    type _BaseUnion = Annotated[bool | int, AfterValidator(lambda v: v)]
+    type _SubUnion = Annotated[_BaseUnion, at.Predicate(lambda v: True)]
+
+    with pytest.raises(TypeError, match=r'_ChainedBad\.a attaches the constraint'):
+        class _ChainedBad(SQLModelBase):
+            a: Annotated[_SubUnion, Field(le=10)]
+
+    # 5. Discriminated union inside PEP 695 alias: unconstrained allowed, constrained rejected
+    class _Cat(SQLModelBase):
+        kind: Literal['cat'] = 'cat'
+
+    class _Dog(SQLModelBase):
+        kind: Literal['dog'] = 'dog'
+
+    type _Pet = Annotated[_Cat | _Dog, Field(discriminator='kind')]
+
+    class _PetHostOk(SQLModelBase):
+        p1: _Pet
+        p2: _Pet | None = None
+        p3: Unset | _Pet = Unset
+
+    assert _PetHostOk(p1=_Cat()).p2 is None
+
+    with pytest.raises(TypeError, match=r'_PetHostBad\.p attaches the constraint'):
+        class _PetHostBad(SQLModelBase):
+            p: Annotated[_Pet, Field(min_length=1)]
+
+    # 6. Table inheriting a multi-member union field keeps JSON column & member-scoped validation;
+    #    rejected table class does not pollute SQLModel.metadata.tables.
+    class _UnionBase(SQLModelBase):
+        mixed: bool | Annotated[int, Field(ge=10)] = Field(sa_type=JSON)
+
+    class _UnionTbl(_UnionBase, table=True):
+        __tablename__ = 'final21_inherited_union_tbl'
+        id: int | None = Field(default=None, primary_key=True)
+
+    assert isinstance(_UnionTbl.__table__.c['mixed'].type, JSON)
+    assert _UnionTbl.model_validate({'mixed': True}).mixed is True
+    with pytest.raises(ValidationError):
+        _ = _UnionTbl.model_validate({'mixed': 5})
+
+    bad_table_name = 'final21_rejected_union_tbl'
+    with pytest.raises(TypeError, match=r'_RejectedTbl\.bad attaches the constraint'):
+        class _RejectedTbl(SQLModelBase, table=True):
+            __tablename__ = bad_table_name
+            id: int | None = Field(default=None, primary_key=True)
+            bad: Annotated[bool | int, Field(ge=1)] = Field(sa_type=JSON)
+
+    assert bad_table_name not in SQLModel.metadata.tables
+
+
+
 
 
 
