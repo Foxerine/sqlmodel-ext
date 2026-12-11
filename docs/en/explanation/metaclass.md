@@ -126,7 +126,7 @@ real_table_args, custom_table_args = [], []
 for arg in raw_table_args:
     (custom_table_args if isinstance(arg, CustomTableArg) else real_table_args).append(arg)
 attrs['__table_args__'] = tuple(real_table_args)
-# appended to the module-level queue classes_with_custom_table_args after super().__new__
+# appended to the module-level queue classes_with_custom_table_args after super().__new__ (removed again if creating the class fails)
 ```
 
 **Why**: SQLAlchemy's `Table.__init__` consumes every element of `__table_args__` immediately — an `Index` referencing a not-yet-existing column raises on the spot. `CustomTableArg` is a generic "defer this" marker: the metaclass only intercepts and enqueues, knowing nothing about the semantics; the current consumer is `mixins.polymorphic.DeferredIndex` (deferred indexes on STI subclass columns). `table_name=` / `abstract=` become `__tablename__` / `__abstract__`.

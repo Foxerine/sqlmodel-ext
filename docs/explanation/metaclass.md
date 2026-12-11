@@ -126,7 +126,7 @@ real_table_args, custom_table_args = [], []
 for arg in raw_table_args:
     (custom_table_args if isinstance(arg, CustomTableArg) else real_table_args).append(arg)
 attrs['__table_args__'] = tuple(real_table_args)
-# super().__new__ 之后追加到模块级队列 classes_with_custom_table_args
+# super().__new__ 之后追加到模块级队列 classes_with_custom_table_args（建类失败时撤回）
 ```
 
 **为什么**：SQLAlchemy 的 `Table.__init__` 会立即消费 `__table_args__` 的每个元素——引用尚不存在的列的 `Index` 当场抛错。`CustomTableArg` 是通用的"延迟处理"标记：元类只负责拦截 + 入队，不知道具体语义；目前的消费者是 `mixins.polymorphic.DeferredIndex`（STI 子类列的延迟索引）。`table_name=` / `abstract=` 分别转成 `__tablename__` / `__abstract__`。

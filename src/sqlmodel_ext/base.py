@@ -2679,13 +2679,40 @@ classes_with_custom_table_args: list[tuple[type, list[CustomTableArg]]] = []
 """
 Queue of classes carrying custom ``table_args`` elements: ``(class, [CustomTableArg, ...])``.
 
-Appended by ``__DeclarativeMeta.__new__`` after class creation completes.
+Appended by ``__DeclarativeMeta.__new__`` once ``super().__new__`` returns; removed
+again if the class's creation fails afterwards (see ``sti_subclasses_to_register``).
 Downstream infrastructure (e.g. ``mixins.polymorphic._create_sti_deferred_indexes()``)
 scans this queue and consumes entries as needed (dispatching on ``isinstance``).
 
 Internal protocol, not part of the public API: public name only because
 :mod:`sqlmodel_ext.mixins.polymorphic` consumes it across module boundaries.
 """
+
+
+sti_subclasses_to_register: list[type] = []
+"""
+Queue of STI subclasses whose columns are registered on the parent table later
+(``mixins.polymorphic.register_sti_columns_for_all_subclasses()``).
+
+Appended by ``AutoPolymorphicIdentityMixin.__init_subclass__``, which runs inside
+``super().__new__`` -- before the class is complete, so before a constraint on a
+union, a later step of ``__DeclarativeMeta.__new__`` or its mapping in
+``__DeclarativeMeta.__init__`` can reject it. Defined here so that the metaclass
+can remove the class when its creation fails: ``__new__`` drops everything
+queued since ``super().__new__`` began, ``__init__`` the class itself. Otherwise
+registering the columns would add those of a class that does not exist to the
+parent table. What SQLAlchemy itself recorded of a class whose mapping failed is
+not undone.
+
+Internal protocol, not part of the public API: public name only because
+:mod:`sqlmodel_ext.mixins.polymorphic` appends to and consumes it.
+"""
+
+
+def _drop_from_registration_queues(cls: type) -> None:
+    """Remove ``cls`` from ``sti_subclasses_to_register`` and ``classes_with_custom_table_args``: mapping it failed (``__DeclarativeMeta.__init__``)."""
+    sti_subclasses_to_register[:] = [queued for queued in sti_subclasses_to_register if queued is not cls]
+    classes_with_custom_table_args[:] = [entry for entry in classes_with_custom_table_args if entry[0] is not cls]
 
 
 class __DeclarativeMeta(SQLModelMetaclass):
@@ -2937,92 +2964,106 @@ class __DeclarativeMeta(SQLModelMetaclass):
                 if isinstance(_fv, SQLModelFieldInfo):
                     _saved_sqlmodel_fis[_fn] = _fv
 
-        # 6. Call parent __new__
-        result = super().__new__(cls, name, bases, attrs, **kwargs)
+        # 6. Call parent __new__. From here on a class whose creation fails must
+        # leave nothing on the registration queues: ``sti_subclasses_to_register``
+        # is appended inside ``super().__new__`` (before Pydantic completes the
+        # class, so before a constraint on a union can reject it),
+        # ``classes_with_custom_table_args`` right after it, and steps 7-11 can
+        # still raise. Everything appended during this class's creation is dropped
+        # -- including what a class created as a side effect of it appended (none
+        # is known). A failure in mapping it later is undone in ``__init__``.
+        sti_queued = len(sti_subclasses_to_register)
+        custom_queued = len(classes_with_custom_table_args)
+        try:
+            result = super().__new__(cls, name, bases, attrs, **kwargs)
 
-        # 6.5. Append intercepted CustomTableArg markers to the module-level
-        # queue for downstream infrastructure. The result class is fully
-        # constructed at this point, so consumers can access __table__ etc.
-        _custom_args = attrs.get('__custom_table_args__')
-        if _custom_args:
-            classes_with_custom_table_args.append((result, _custom_args))
+            # 6.5. Append intercepted CustomTableArg markers to the module-level
+            # queue for downstream infrastructure. The result class is fully
+            # constructed at this point, so consumers can access __table__ etc.
+            _custom_args = attrs.get('__custom_table_args__')
+            if _custom_args:
+                classes_with_custom_table_args.append((result, _custom_args))
 
-        # 7. Restore SQLModel FieldInfo attributes discarded by Pydantic and rebuild Columns.
-        # Pydantic FieldInfo uses __slots__, so setattr for SQLModel extensions is silently
-        # ignored. We replace the Pydantic FieldInfo with our saved SQLModelFieldInfo and
-        # rebuild the Column via get_column_from_field().
-        if _saved_sqlmodel_fis:
-            for _fn, _saved_fi in _saved_sqlmodel_fis.items():
-                _current_fi = result.model_fields.get(_fn)
-                if _current_fi is None:
-                    continue
-                _merge_field_info_attrs(_saved_fi, _current_fi)
-                if _saved_fi.default is Undefined and _current_fi.default is not Undefined:
-                    _saved_fi.default = _current_fi.default
-                if _saved_fi.default_factory is None and _current_fi.default_factory is not None:
-                    _saved_fi.default_factory = _current_fi.default_factory
-                result.model_fields[_fn] = _saved_fi
-                _col = get_column_from_field(_saved_fi)
-                setattr(result, _fn, _col)
+            # 7. Restore SQLModel FieldInfo attributes discarded by Pydantic and rebuild Columns.
+            # Pydantic FieldInfo uses __slots__, so setattr for SQLModel extensions is silently
+            # ignored. We replace the Pydantic FieldInfo with our saved SQLModelFieldInfo and
+            # rebuild the Column via get_column_from_field().
+            if _saved_sqlmodel_fis:
+                for _fn, _saved_fi in _saved_sqlmodel_fis.items():
+                    _current_fi = result.model_fields.get(_fn)
+                    if _current_fi is None:
+                        continue
+                    _merge_field_info_attrs(_saved_fi, _current_fi)
+                    if _saved_fi.default is Undefined and _current_fi.default is not Undefined:
+                        _saved_fi.default = _current_fi.default
+                    if _saved_fi.default_factory is None and _current_fi.default_factory is not None:
+                        _saved_fi.default_factory = _current_fi.default_factory
+                    result.model_fields[_fn] = _saved_fi
+                    _col = get_column_from_field(_saved_fi)
+                    setattr(result, _fn, _col)
 
-        # 8. Fix: inherit parent's __sqlmodel_relationships__ for JTI
-        if kwargs.get('table', False):
+            # 8. Fix: inherit parent's __sqlmodel_relationships__ for JTI
+            if kwargs.get('table', False):
+                for base in bases:
+                    if hasattr(base, '__sqlmodel_relationships__'):
+                        for rel_name, rel_info in base.__sqlmodel_relationships__.items():
+                            if rel_name not in result.__sqlmodel_relationships__:
+                                result.__sqlmodel_relationships__[rel_name] = rel_info
+                                if hasattr(base, rel_name):
+                                    base_attr = getattr(base, rel_name)
+                                    setattr(result, rel_name, base_attr)
+
+            # 9. Forbid redefining parent's Relationship fields
             for base in bases:
-                if hasattr(base, '__sqlmodel_relationships__'):
-                    for rel_name, rel_info in base.__sqlmodel_relationships__.items():
-                        if rel_name not in result.__sqlmodel_relationships__:
-                            result.__sqlmodel_relationships__[rel_name] = rel_info
-                            if hasattr(base, rel_name):
-                                base_attr = getattr(base, rel_name)
-                                setattr(result, rel_name, base_attr)
+                parent_relationships = getattr(base, '__sqlmodel_relationships__', {})
+                for rel_name in parent_relationships:
+                    if rel_name in attrs:
+                        raise TypeError(
+                            f"Class {name} cannot redefine parent {base.__name__}'s "
+                            + f"Relationship field '{rel_name}'. "
+                            + f"Modify the relationship in the parent class instead."
+                        )
 
-        # 9. Forbid redefining parent's Relationship fields
-        for base in bases:
-            parent_relationships = getattr(base, '__sqlmodel_relationships__', {})
-            for rel_name in parent_relationships:
-                if rel_name in attrs:
-                    raise TypeError(
-                        f"Class {name} cannot redefine parent {base.__name__}'s "
-                        + f"Relationship field '{rel_name}'. "
-                        + f"Modify the relationship in the parent class instead."
-                    )
+            # 10. Inherit parent field descriptions (use_attribute_docstrings fix)
+            # Pydantic's use_attribute_docstrings parses docstrings from source AST.
+            # When a subclass overrides a field (e.g. UpdateRequest changes `name: str`
+            # to `name: str | None = None`) or ``partial=True`` programmatically
+            # generates annotations, there is no docstring in source → description lost.
+            # Fix: inherit missing descriptions from parent's model_fields via MRO.
+            needs_rebuild = False
+            for fname, finfo in result.model_fields.items():
+                if finfo.description is not None:
+                    continue
+                for parent in result.__mro__[1:]:
+                    parent_fields = getattr(parent, 'model_fields', None)
+                    if parent_fields and fname in parent_fields:
+                        parent_desc = parent_fields[fname].description
+                        if parent_desc is not None:
+                            finfo.description = parent_desc
+                            needs_rebuild = True
+                            break
 
-        # 10. Inherit parent field descriptions (use_attribute_docstrings fix)
-        # Pydantic's use_attribute_docstrings parses docstrings from source AST.
-        # When a subclass overrides a field (e.g. UpdateRequest changes `name: str`
-        # to `name: str | None = None`) or ``partial=True`` programmatically
-        # generates annotations, there is no docstring in source → description lost.
-        # Fix: inherit missing descriptions from parent's model_fields via MRO.
-        needs_rebuild = False
-        for fname, finfo in result.model_fields.items():
-            if finfo.description is not None:
-                continue
-            for parent in result.__mro__[1:]:
-                parent_fields = getattr(parent, 'model_fields', None)
-                if parent_fields and fname in parent_fields:
-                    parent_desc = parent_fields[fname].description
-                    if parent_desc is not None:
-                        finfo.description = parent_desc
+            # 11. Fix: remove Relationship fields from model_fields/__pydantic_fields__
+            relationships = getattr(result, '__sqlmodel_relationships__', {})
+            if relationships:
+                model_fields = getattr(result, 'model_fields', {})
+                pydantic_fields = getattr(result, '__pydantic_fields__', {})
+
+                for rel_name in relationships:
+                    if rel_name in model_fields:
+                        del model_fields[rel_name]
                         needs_rebuild = True
-                        break
+                    if rel_name in pydantic_fields:
+                        del pydantic_fields[rel_name]
+                        needs_rebuild = True
 
-        # 11. Fix: remove Relationship fields from model_fields/__pydantic_fields__
-        relationships = getattr(result, '__sqlmodel_relationships__', {})
-        if relationships:
-            model_fields = getattr(result, 'model_fields', {})
-            pydantic_fields = getattr(result, '__pydantic_fields__', {})
-
-            for rel_name in relationships:
-                if rel_name in model_fields:
-                    del model_fields[rel_name]
-                    needs_rebuild = True
-                if rel_name in pydantic_fields:
-                    del pydantic_fields[rel_name]
-                    needs_rebuild = True
-
-        # Rebuild Pydantic schema (description inheritance or Relationship removal)
-        if needs_rebuild and hasattr(result, 'model_rebuild'):
-            result.model_rebuild(force=True)
+            # Rebuild Pydantic schema (description inheritance or Relationship removal)
+            if needs_rebuild and hasattr(result, 'model_rebuild'):
+                result.model_rebuild(force=True)
+        except BaseException:
+            del sti_subclasses_to_register[sti_queued:]
+            del classes_with_custom_table_args[custom_queued:]
+            raise
 
         # 12. Register partial classes (see ``optional_dto_registry``)
         if is_partial:
@@ -3043,293 +3084,304 @@ class __DeclarativeMeta(SQLModelMetaclass):
         SQLModel's original behavior skips DeclarativeMeta.__init__ if any base
         is a table model. This fix detects JTI scenarios and forces the call
         to create the child table.
+
+        By now ``sti_subclasses_to_register`` and ``classes_with_custom_table_args``
+        may hold the class (``__new__``). When mapping it fails -- in the
+        relationship setup before SQLAlchemy is called, or in SQLAlchemy's
+        mapping -- the class is removed from both
+        (``_drop_from_registration_queues``). What SQLAlchemy itself recorded of
+        a class whose mapping failed is not undone.
         """
         from pydantic._internal._model_construction import ModelMetaclass
         from sqlalchemy.orm import DeclarativeMeta
         from sqlmodel._compat import is_table_model_class
 
-        if not is_table_model_class(cls):
-            ModelMetaclass.__init__(cls, name, bases, attrs, **kwargs)
-            return
+        try:
+            if not is_table_model_class(cls):
+                ModelMetaclass.__init__(cls, name, bases, attrs, **kwargs)
+                return
 
-        base_is_table = any(is_table_model_class(base) for base in bases)
+            base_is_table = any(is_table_model_class(base) for base in bases)
 
-        if not base_is_table:
-            cls._setup_relationships()
-            DeclarativeMeta.__init__(cls, name, bases, attrs, **kwargs)
-            return
+            if not base_is_table:
+                cls._setup_relationships()
+                DeclarativeMeta.__init__(cls, name, bases, attrs, **kwargs)
+                return
 
-        # Detect JTI scenario
-        current_tablename = getattr(cls, '__tablename__', None)
+            # Detect JTI scenario
+            current_tablename = getattr(cls, '__tablename__', None)
 
-        parent_tablename = None
-        for base in bases:
-            if is_table_model_class(base) and hasattr(base, '__tablename__'):
-                parent_tablename = base.__tablename__
-                break
-
-        has_different_tablename = (
-            current_tablename is not None
-            and parent_tablename is not None
-            and current_tablename != parent_tablename
-        )
-
-        has_fk_to_parent = False
-
-        def _normalize_tablename(name: str) -> str:
-            return name.replace('_', '').lower()
-
-        def _fk_matches_parent(fk_str: str, parent_table: str | None) -> bool:
-            if not fk_str or not parent_table:
-                return False
-            parts = fk_str.split('.')
-            if len(parts) >= 2:
-                fk_table = parts[-2]
-                return _normalize_tablename(fk_table) == _normalize_tablename(parent_table)
-            return False
-
-        if has_different_tablename and parent_tablename:
-            # JTI FK must also be primary_key (created by SubclassIdMixin).
-            # A FK pointing to the parent table that is NOT a PK (e.g. self-referential
-            # parent_transaction_id) should NOT be identified as JTI inheritance.
-            def _is_jti_fk(fi: typing.Any) -> bool:
-                fk = getattr(fi, 'foreign_key', None)
-                pk = getattr(fi, 'primary_key', None)
-                return (
-                    fk is not None
-                    and isinstance(fk, str)
-                    and pk is True  # PydanticUndefined is truthy, must compare strictly
-                    and _fk_matches_parent(fk, parent_tablename)
-                )
-
-            for field_name, field_info in cls.model_fields.items():
-                if _is_jti_fk(field_info):
-                    has_fk_to_parent = True
+            parent_tablename = None
+            for base in bases:
+                if is_table_model_class(base) and hasattr(base, '__tablename__'):
+                    parent_tablename = base.__tablename__
                     break
 
-            if not has_fk_to_parent:
+            has_different_tablename = (
+                current_tablename is not None
+                and parent_tablename is not None
+                and current_tablename != parent_tablename
+            )
+
+            has_fk_to_parent = False
+
+            def _normalize_tablename(name: str) -> str:
+                return name.replace('_', '').lower()
+
+            def _fk_matches_parent(fk_str: str, parent_table: str | None) -> bool:
+                if not fk_str or not parent_table:
+                    return False
+                parts = fk_str.split('.')
+                if len(parts) >= 2:
+                    fk_table = parts[-2]
+                    return _normalize_tablename(fk_table) == _normalize_tablename(parent_table)
+                return False
+
+            if has_different_tablename and parent_tablename:
+                # JTI FK must also be primary_key (created by SubclassIdMixin).
+                # A FK pointing to the parent table that is NOT a PK (e.g. self-referential
+                # parent_transaction_id) should NOT be identified as JTI inheritance.
+                def _is_jti_fk(fi: typing.Any) -> bool:
+                    fk = getattr(fi, 'foreign_key', None)
+                    pk = getattr(fi, 'primary_key', None)
+                    return (
+                        fk is not None
+                        and isinstance(fk, str)
+                        and pk is True  # PydanticUndefined is truthy, must compare strictly
+                        and _fk_matches_parent(fk, parent_tablename)
+                    )
+
+                for field_name, field_info in cls.model_fields.items():
+                    if _is_jti_fk(field_info):
+                        has_fk_to_parent = True
+                        break
+
+                if not has_fk_to_parent:
+                    for base in bases:
+                        if hasattr(base, 'model_fields'):
+                            for field_name, field_info in base.model_fields.items():
+                                if _is_jti_fk(field_info):
+                                    has_fk_to_parent = True
+                                    break
+                        if has_fk_to_parent:
+                            break
+
+            is_joined_inheritance = has_different_tablename and has_fk_to_parent
+
+            if is_joined_inheritance:
+                # JTI: create child table
+                from sqlalchemy import ForeignKey
+                from sqlalchemy import Uuid as SA_UUID
+                from sqlalchemy.exc import NoInspectionAvailable
+                from sqlalchemy.orm.attributes import InstrumentedAttribute
+
+                # Collect all ancestor table column names
+                ancestor_column_names: set[str] = set()
+                # ``__mro__[0]`` is ``cls`` itself; only its ancestors are collected.
+                for ancestor in cls.__mro__[1:]:
+                    if is_table_model_class(ancestor):
+                        try:
+                            mapper = sa_inspect(ancestor)
+                            for col in mapper.local_table.columns:
+                                if col.name.startswith('_polymorphic'):
+                                    continue
+                                ancestor_column_names.add(col.name)
+                        except NoInspectionAvailable:
+                            continue
+
+                # Find child-own fields
+                child_own_fields: set[str] = set()
+                for field_name in cls.model_fields:
+                    is_inherited = False
+                    for base in bases:
+                        if hasattr(base, 'model_fields') and field_name in base.model_fields:
+                            is_inherited = True
+                            break
+                    if not is_inherited:
+                        child_own_fields.add(field_name)
+
+                # Rebuild FK field
+                fk_field_name = None
                 for base in bases:
                     if hasattr(base, 'model_fields'):
                         for field_name, field_info in base.model_fields.items():
-                            if _is_jti_fk(field_info):
-                                has_fk_to_parent = True
+                            fk = getattr(field_info, 'foreign_key', None)
+                            pk = getattr(field_info, 'primary_key', False)
+                            if fk is not None and isinstance(fk, str) and _fk_matches_parent(fk, parent_tablename):
+                                fk_field_name = field_name
+                                new_col = Column(
+                                    field_name,
+                                    SA_UUID(),
+                                    ForeignKey(fk),
+                                    primary_key=pk if pk else False
+                                )
+                                setattr(cls, field_name, new_col)
                                 break
-                    if has_fk_to_parent:
+                        else:
+                            continue
                         break
 
-        is_joined_inheritance = has_different_tablename and has_fk_to_parent
-
-        if is_joined_inheritance:
-            # JTI: create child table
-            from sqlalchemy import ForeignKey
-            from sqlalchemy import Uuid as SA_UUID
-            from sqlalchemy.exc import NoInspectionAvailable
-            from sqlalchemy.orm.attributes import InstrumentedAttribute
-
-            # Collect all ancestor table column names
-            ancestor_column_names: set[str] = set()
-            # ``__mro__[0]`` is ``cls`` itself; only its ancestors are collected.
-            for ancestor in cls.__mro__[1:]:
-                if is_table_model_class(ancestor):
-                    try:
-                        mapper = sa_inspect(ancestor)
-                        for col in mapper.local_table.columns:
-                            if col.name.startswith('_polymorphic'):
-                                continue
-                            ancestor_column_names.add(col.name)
-                    except NoInspectionAvailable:
+                # Remove ancestor columns from child class
+                for col_name in ancestor_column_names:
+                    if col_name == fk_field_name:
+                        continue
+                    if col_name == 'id':
+                        continue
+                    if col_name in child_own_fields:
                         continue
 
-            # Find child-own fields
-            child_own_fields: set[str] = set()
-            for field_name in cls.model_fields:
-                is_inherited = False
-                for base in bases:
-                    if hasattr(base, 'model_fields') and field_name in base.model_fields:
-                        is_inherited = True
-                        break
-                if not is_inherited:
-                    child_own_fields.add(field_name)
+                    if col_name in cls.__dict__:
+                        attr = cls.__dict__[col_name]
+                        if isinstance(attr, (Column, InstrumentedAttribute)):
+                            try:
+                                delattr(cls, col_name)
+                            except AttributeError:
+                                pass
 
-            # Rebuild FK field
-            fk_field_name = None
-            for base in bases:
-                if hasattr(base, 'model_fields'):
-                    for field_name, field_info in base.model_fields.items():
-                        fk = getattr(field_info, 'foreign_key', None)
-                        pk = getattr(field_info, 'primary_key', False)
-                        if fk is not None and isinstance(fk, str) and _fk_matches_parent(fk, parent_tablename):
-                            fk_field_name = field_name
-                            new_col = Column(
-                                field_name,
-                                SA_UUID(),
-                                ForeignKey(fk),
-                                primary_key=pk if pk else False
-                            )
-                            setattr(cls, field_name, new_col)
+                # Setup only child-own relationships
+                child_own_relationships: set[str] = set()
+                for rel_name in cls.__sqlmodel_relationships__:
+                    is_inherited = False
+                    for base in bases:
+                        if hasattr(base, '__sqlmodel_relationships__') and rel_name in base.__sqlmodel_relationships__:
+                            is_inherited = True
                             break
-                    else:
-                        continue
-                    break
+                    if not is_inherited:
+                        child_own_relationships.add(rel_name)
 
-            # Remove ancestor columns from child class
-            for col_name in ancestor_column_names:
-                if col_name == fk_field_name:
-                    continue
-                if col_name == 'id':
-                    continue
-                if col_name in child_own_fields:
-                    continue
+                if child_own_relationships:
+                    cls._setup_relationships(only_these=child_own_relationships)
 
-                if col_name in cls.__dict__:
-                    attr = cls.__dict__[col_name]
-                    if isinstance(attr, (Column, InstrumentedAttribute)):
-                        try:
-                            delattr(cls, col_name)
-                        except AttributeError:
-                            pass
+                DeclarativeMeta.__init__(cls, name, bases, attrs, **kwargs)
+            else:
+                # STI: child shares parent table
+                ModelMetaclass.__init__(cls, name, bases, attrs, **kwargs)
 
-            # Setup only child-own relationships
-            child_own_relationships: set[str] = set()
-            for rel_name in cls.__sqlmodel_relationships__:
-                is_inherited = False
-                for base in bases:
-                    if hasattr(base, '__sqlmodel_relationships__') and rel_name in base.__sqlmodel_relationships__:
-                        is_inherited = True
-                        break
-                if not is_inherited:
-                    child_own_relationships.add(rel_name)
+                is_sti_child = (
+                    current_tablename is not None
+                    and parent_tablename is not None
+                    and current_tablename == parent_tablename
+                )
 
-            if child_own_relationships:
-                cls._setup_relationships(only_these=child_own_relationships)
+                if is_sti_child:
+                    mapper_args = getattr(cls, '__mapper_args__', {})
+                    polymorphic_identity = mapper_args.get('polymorphic_identity')
 
-            DeclarativeMeta.__init__(cls, name, bases, attrs, **kwargs)
-        else:
-            # STI: child shares parent table
-            ModelMetaclass.__init__(cls, name, bases, attrs, **kwargs)
+                    # Support both concrete classes (polymorphic_identity set) and
+                    # abstract intermediate classes (polymorphic_identity=None, polymorphic_abstract=True)
+                    parent_cls = None
+                    for base in bases:
+                        if is_table_model_class(base) and hasattr(base, '__mapper__'):
+                            parent_cls = base
+                            break
 
-            is_sti_child = (
-                current_tablename is not None
-                and parent_tablename is not None
-                and current_tablename == parent_tablename
-            )
+                    if parent_cls is not None:
+                        registry = parent_cls._sa_registry
 
-            if is_sti_child:
-                mapper_args = getattr(cls, '__mapper_args__', {})
-                polymorphic_identity = mapper_args.get('polymorphic_identity')
+                        rels = getattr(cls, '__sqlmodel_relationships__', {})
+                        own_rels = {}
+                        for rel_name, rel_info in rels.items():
+                            is_inherited = any(
+                                hasattr(base, '__sqlmodel_relationships__') and rel_name in base.__sqlmodel_relationships__
+                                for base in bases
+                            )
+                            if not is_inherited:
+                                own_rels[rel_name] = rel_info
 
-                # Support both concrete classes (polymorphic_identity set) and
-                # abstract intermediate classes (polymorphic_identity=None, polymorphic_abstract=True)
-                parent_cls = None
-                for base in bases:
-                    if is_table_model_class(base) and hasattr(base, '__mapper__'):
-                        parent_cls = base
-                        break
+                        properties = {}
+                        if own_rels:
+                            for rel_name, rel_info in own_rels.items():
+                                if rel_info.sa_relationship:
+                                    properties[rel_name] = rel_info.sa_relationship
+                                else:
+                                    raw_ann = cls.__annotations__.get(rel_name)
+                                    if raw_ann:
+                                        origin = get_origin(raw_ann)
+                                        if origin is Mapped:
+                                            ann = raw_ann.__args__[0]
+                                        else:
+                                            ann = raw_ann
+                                        relationship_to = _resolve_relationship_target(
+                                            name=rel_name, rel_info=rel_info, annotation=ann
+                                        )
+                                        rel_kwargs: dict[str, typing.Any] = {}
+                                        if rel_info.back_populates:
+                                            rel_kwargs["back_populates"] = rel_info.back_populates
+                                        if rel_info.cascade_delete:
+                                            rel_kwargs["cascade"] = "all, delete-orphan"
+                                        if rel_info.passive_deletes:
+                                            rel_kwargs["passive_deletes"] = rel_info.passive_deletes
+                                        if rel_info.link_model:
+                                            ins = sa_inspect(rel_info.link_model)
+                                            local_table = getattr(ins, "local_table")
+                                            if local_table is None:
+                                                raise RuntimeError(
+                                                    f"Could not find secondary table for {rel_name}: {rel_info.link_model}"
+                                                )
+                                            rel_kwargs["secondary"] = local_table
 
-                if parent_cls is not None:
-                    registry = parent_cls._sa_registry
+                                        rel_args: list[typing.Any] = []
+                                        if rel_info.sa_relationship_args:
+                                            rel_args.extend(rel_info.sa_relationship_args)
+                                        if rel_info.sa_relationship_kwargs:
+                                            rel_kwargs.update(rel_info.sa_relationship_kwargs)
 
-                    rels = getattr(cls, '__sqlmodel_relationships__', {})
-                    own_rels = {}
-                    for rel_name, rel_info in rels.items():
-                        is_inherited = any(
-                            hasattr(base, '__sqlmodel_relationships__') and rel_name in base.__sqlmodel_relationships__
-                            for base in bases
+                                        # Default lazy='raise_on_sql' for async safety:
+                                        # prevents accidental lazy-loading which causes
+                                        # MissingGreenlet errors in async environments.
+                                        if 'lazy' not in rel_kwargs:
+                                            rel_kwargs['lazy'] = 'raise_on_sql'
+
+                                        # STI foreign_keys deferred resolution:
+                                        # STI child columns are not yet registered as ColumnProperty
+                                        # during configure_mappers(), so string foreign_keys fail.
+                                        # Convert to callable for lazy resolution from table columns.
+                                        if 'foreign_keys' in rel_kwargs:
+                                            _fk_val = rel_kwargs['foreign_keys']
+                                            if isinstance(_fk_val, str):
+                                                rel_kwargs['foreign_keys'] = _make_sti_fk_resolver(
+                                                    _fk_val, registry
+                                                )
+                                        else:
+                                            # Auto-detect FK ambiguity: when the "many" side STI child
+                                            # has a {rel_name}_id FK field but foreign_keys is not
+                                            # explicitly specified, add a callable to disambiguate.
+                                            _fk_field = f'{rel_name}_id'
+                                            _model_fields = getattr(cls, 'model_fields', None) or {}
+                                            if _fk_field in _model_fields:
+                                                _tbl = parent_cls.__table__
+                                                _fn = _fk_field
+                                                # Defaults bind the current loop values (late-binding closure guard).
+                                                def _resolve_fk_columns(
+                                                    _t: Table = _tbl,
+                                                    _f: str = _fn,
+                                                ) -> list[Column[Any]]:
+                                                    return [_t.c[_f]]
+
+                                                rel_kwargs['foreign_keys'] = _resolve_fk_columns
+
+                                        properties[rel_name] = sa_relationship(relationship_to, *rel_args, **rel_kwargs)
+
+                        # Build map_imperatively kwargs conditionally
+                        map_kwargs: dict[str, typing.Any] = {
+                            'inherits': parent_cls,
+                            'properties': properties if properties else None,
+                        }
+                        if polymorphic_identity is not None:
+                            map_kwargs['polymorphic_identity'] = polymorphic_identity
+                        # Abstract intermediate classes (polymorphic_abstract=True)
+                        # need polymorphic_abstract=True forwarded to map_imperatively
+                        if mapper_args.get('polymorphic_abstract'):
+                            map_kwargs['polymorphic_abstract'] = True
+
+                        registry.map_imperatively(
+                            cls,
+                            parent_cls.__table__,
+                            **map_kwargs,
                         )
-                        if not is_inherited:
-                            own_rels[rel_name] = rel_info
-
-                    properties = {}
-                    if own_rels:
-                        for rel_name, rel_info in own_rels.items():
-                            if rel_info.sa_relationship:
-                                properties[rel_name] = rel_info.sa_relationship
-                            else:
-                                raw_ann = cls.__annotations__.get(rel_name)
-                                if raw_ann:
-                                    origin = get_origin(raw_ann)
-                                    if origin is Mapped:
-                                        ann = raw_ann.__args__[0]
-                                    else:
-                                        ann = raw_ann
-                                    relationship_to = _resolve_relationship_target(
-                                        name=rel_name, rel_info=rel_info, annotation=ann
-                                    )
-                                    rel_kwargs: dict[str, typing.Any] = {}
-                                    if rel_info.back_populates:
-                                        rel_kwargs["back_populates"] = rel_info.back_populates
-                                    if rel_info.cascade_delete:
-                                        rel_kwargs["cascade"] = "all, delete-orphan"
-                                    if rel_info.passive_deletes:
-                                        rel_kwargs["passive_deletes"] = rel_info.passive_deletes
-                                    if rel_info.link_model:
-                                        ins = sa_inspect(rel_info.link_model)
-                                        local_table = getattr(ins, "local_table")
-                                        if local_table is None:
-                                            raise RuntimeError(
-                                                f"Could not find secondary table for {rel_name}: {rel_info.link_model}"
-                                            )
-                                        rel_kwargs["secondary"] = local_table
-
-                                    rel_args: list[typing.Any] = []
-                                    if rel_info.sa_relationship_args:
-                                        rel_args.extend(rel_info.sa_relationship_args)
-                                    if rel_info.sa_relationship_kwargs:
-                                        rel_kwargs.update(rel_info.sa_relationship_kwargs)
-
-                                    # Default lazy='raise_on_sql' for async safety:
-                                    # prevents accidental lazy-loading which causes
-                                    # MissingGreenlet errors in async environments.
-                                    if 'lazy' not in rel_kwargs:
-                                        rel_kwargs['lazy'] = 'raise_on_sql'
-
-                                    # STI foreign_keys deferred resolution:
-                                    # STI child columns are not yet registered as ColumnProperty
-                                    # during configure_mappers(), so string foreign_keys fail.
-                                    # Convert to callable for lazy resolution from table columns.
-                                    if 'foreign_keys' in rel_kwargs:
-                                        _fk_val = rel_kwargs['foreign_keys']
-                                        if isinstance(_fk_val, str):
-                                            rel_kwargs['foreign_keys'] = _make_sti_fk_resolver(
-                                                _fk_val, registry
-                                            )
-                                    else:
-                                        # Auto-detect FK ambiguity: when the "many" side STI child
-                                        # has a {rel_name}_id FK field but foreign_keys is not
-                                        # explicitly specified, add a callable to disambiguate.
-                                        _fk_field = f'{rel_name}_id'
-                                        _model_fields = getattr(cls, 'model_fields', None) or {}
-                                        if _fk_field in _model_fields:
-                                            _tbl = parent_cls.__table__
-                                            _fn = _fk_field
-                                            # Defaults bind the current loop values (late-binding closure guard).
-                                            def _resolve_fk_columns(
-                                                _t: Table = _tbl,
-                                                _f: str = _fn,
-                                            ) -> list[Column[Any]]:
-                                                return [_t.c[_f]]
-
-                                            rel_kwargs['foreign_keys'] = _resolve_fk_columns
-
-                                    properties[rel_name] = sa_relationship(relationship_to, *rel_args, **rel_kwargs)
-
-                    # Build map_imperatively kwargs conditionally
-                    map_kwargs: dict[str, typing.Any] = {
-                        'inherits': parent_cls,
-                        'properties': properties if properties else None,
-                    }
-                    if polymorphic_identity is not None:
-                        map_kwargs['polymorphic_identity'] = polymorphic_identity
-                    # Abstract intermediate classes (polymorphic_abstract=True)
-                    # need polymorphic_abstract=True forwarded to map_imperatively
-                    if mapper_args.get('polymorphic_abstract'):
-                        map_kwargs['polymorphic_abstract'] = True
-
-                    registry.map_imperatively(
-                        cls,
-                        parent_cls.__table__,
-                        **map_kwargs,
-                    )
+        except BaseException:
+            _drop_from_registration_queues(cls)
+            raise
 
     def _setup_relationships(cls, only_these: set[str] | None = None) -> None:
         """
