@@ -7,6 +7,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > there is no stability or backward-compatibility guarantee between versions, and
 > you use it at your own risk. Pin the exact version you depend on.
 
+## [Unreleased]
+
+### Changed
+
+- The check for a value constraint on a union no longer judges again a field a class inherits
+  unchanged -- same annotation, same metadata, the same validators and serializers applying
+  to it -- from a `SQLModelBase` base the check passed; a parametrized generic still judges
+  every field. Most of its cost was Pydantic generating every field's schema a second time,
+  inherited ones in every subclass: on a project of about 3,400 models the fields judged went
+  from 35,050 to 12,180 and the check's time down by about 70%. A subclass that changes how Pydantic generates such a
+  field without declaring it again (another `model_config`, say) is not noticed.
+
 ## [0.5.6]
 
 ### Changed
