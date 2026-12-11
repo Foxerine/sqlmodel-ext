@@ -26,8 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   that caught the error and went on (a test, an interactive session) got the columns of a
   class that does not exist added to the parent table by
   `register_sti_columns_for_all_subclasses()`. The metaclass now drops what a class queued
-  (on the STI queue and on `classes_with_custom_table_args`) when its creation fails.
-  Failures in SQLAlchemy's mapping step are not undone. The STI queue moved from
+  (on the STI queue and on `classes_with_custom_table_args`) when its creation fails,
+  including in its mapping (relationship setup, SQLAlchemy's mapper); what SQLAlchemy itself
+  recorded of a class whose mapping failed is not undone. The STI queue moved from
   `sqlmodel_ext.mixins.polymorphic._sti_subclasses_to_register` to
   `sqlmodel_ext.base.sti_subclasses_to_register` (internal protocol, not public API).
 
