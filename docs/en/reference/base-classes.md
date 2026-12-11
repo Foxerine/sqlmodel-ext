@@ -108,6 +108,8 @@ In the rejected `T | None` cases a `None` value would otherwise fail at runtime 
 
 In Pydantic a `ref` identifies one schema: give different schemas different `ref`s, and return a new schema rather than changing the one obtained. Where the check misses a constraint, the behavior is the one without the check.
 
+A field a class inherits unchanged -- same annotation, same metadata, the same validators and serializers applying to it -- from a base the check passed is not judged again (a parametrized generic judges every field). So a subclass that changes how Pydantic generates such a field another way, such as a different `model_config`, without declaring the field again, is not noticed either.
+
 **Inheritance patterns**:
 
 - `class XxxBase(SQLModelBase)` — pure data model (no table), used for API input/output

@@ -35,6 +35,7 @@ from pydantic import AliasChoices, BaseModel, Discriminator, GetCoreSchemaHandle
 from pydantic import Field as PydanticField
 from pydantic._internal._config import ConfigWrapper  # Internal API: a model's config as Pydantic's schema generation reads it; same signature 2.12 - 2.14
 from pydantic._internal._generate_schema import GenerateSchema  # Internal API: subclassed by _ConstraintRecorder; the overridden methods have the same signatures 2.12 - 2.14 and are checked at import
+from pydantic._internal._generate_schema import filter_field_decorator_info_by_field  # Internal API: the decorators Pydantic applies to a field; same signature 2.12 - 2.14
 from pydantic._internal._generics import get_model_typevars_map  # Internal API: a model's type-parameter substitutions as Pydantic passes them to GenerateSchema; same signature 2.12 - 2.14
 from pydantic._internal._schema_generation_shared import CallbackGetCoreSchemaHandler  # Internal API: the handler Pydantic's _get_wrapped_inner_schema returns; same signature 2.12 - 2.14
 from pydantic._internal._known_annotated_metadata import (  # Internal API: Pydantic's own reading of constraint metadata; same signatures 2.12 - 2.14
@@ -760,6 +761,62 @@ def _same_objects(first: Sequence[object], second: Sequence[object]) -> bool:
     return len(first) == len(second) and all(one is other for one, other in zip(first, second, strict=True))
 
 
+def _field_decorators(model: type[BaseModel], name: str) -> list[tuple[str, object, object]]:
+    """
+    The validators and serializers Pydantic applies to ``model``'s field ``name`` (``_common_field_schema``), by name and decorator info.
+
+    A serializer comes with its function too: without ``return_type`` Pydantic
+    generates the schema of the function's return annotation, so a subclass
+    overriding it changes the field's schema with the info unchanged. A
+    validator's function does not enter the schema.
+    """
+    decorators = model.__pydantic_decorators__
+    return [
+        *((decorator.cls_var_name, decorator.info, None) for decorator in filter_field_decorator_info_by_field(decorators.validators.values(), name)),
+        *((decorator.cls_var_name, decorator.info, None) for decorator in filter_field_decorator_info_by_field(decorators.field_validators.values(), name)),
+        *(
+            (
+                decorator.cls_var_name,
+                decorator.info,
+                decorator.func.__func__ if isinstance(decorator.func, types.MethodType) else decorator.func,
+            )
+            for decorator in filter_field_decorator_info_by_field(decorators.field_serializers.values(), name)
+        ),
+    ]
+
+
+def _checked_on_base(model: type[BaseModel], name: str, field_info: FieldInfo) -> bool:
+    """
+    Whether ``model``'s field ``name`` is inherited unchanged from a base the check passed, so that judging it again could only repeat that answer.
+
+    The base is the one Pydantic takes the field from: the first of
+    ``model.__bases__`` that has it. It must be a ``SQLModelBase`` model
+    Pydantic has completed -- the check ran on it then, and a model it
+    rejects is set back to not built -- and ``model`` must not substitute
+    type parameters (a parametrized generic). The field is unchanged when
+    its annotation equals the base's, its metadata are the same objects, and
+    the same validators and serializers apply to it, compared by name and
+    decorator info (which Pydantic hands on to a subclass, as a copy from
+    2.14 on).
+
+    Not noticed: a subclass changing how Pydantic generates the field
+    without declaring it again or decorating it -- another ``model_config``.
+    The check guards against careless mistakes, and the field is written
+    there as in the base.
+    """
+    if get_model_typevars_map(model):
+        return False
+    base = next((base for base in model.__bases__ if name in getattr(base, '__pydantic_fields__', {})), None)
+    if base is None or not issubclass(base, SQLModelBase) or not base.__pydantic_complete__:
+        return False
+    inherited = base.__pydantic_fields__[name]
+    return (
+        field_info.annotation == inherited.annotation
+        and _same_objects(field_info.metadata, inherited.metadata)
+        and _field_decorators(model, name) == _field_decorators(base, name)
+    )
+
+
 def _shape(schema: pydantic_core_schema.CoreSchema) -> tuple[_Node, ...]:
     """Every schema in ``_value_schemas(schema)`` as it is now, to tell later which of them a hook changed in place."""
     return tuple(_Node.of(node) for node in _value_schemas(schema))
@@ -1054,7 +1111,9 @@ with warnings.catch_warnings():
 
             - a field by ``_common_field_schema`` -- the field's metadata, its
               discriminator and the model's field validators applied as when
-              Pydantic built it;
+              Pydantic built it; not a field inherited unchanged from a base the
+              check passed (``_checked_on_base``), which could only be judged
+              as there;
             - a computed field by ``_computed_field_schema`` on a copy of its
               decorator (Pydantic stores the return type it resolves on the
               decorator it is given) -- its return type and the field serializers
@@ -1089,6 +1148,8 @@ with warnings.catch_warnings():
                     places.append(recorder._place(2, '__pydantic_extra__'))
                     recorder._generate_extras_schemas(model)
                 for name, field_info in model.model_fields.items():
+                    if _checked_on_base(model, name, field_info):
+                        continue
                     places.append(recorder._place(0, name))
                     _ = recorder._common_field_schema(name, field_info, decorators)
                 for name, decorator in decorators.computed_fields.items():
@@ -3556,7 +3617,8 @@ class SQLModelBase(SQLModel, metaclass=__DeclarativeMeta):
         """
         Reject a value constraint attached to a union instead of to one of its members (see ``_ConstraintRecorder``).
 
-        Every field is checked, then the return type of every computed field,
+        Every field is checked but one inherited unchanged from a base the check
+        passed (``_checked_on_base``), then the return type of every computed field,
         then the keys and values of extra fields (``extra='allow'`` with a
         ``__pydantic_extra__`` annotation), then the return type of the model
         serializer. Pydantic calls this once every field is resolved -- at

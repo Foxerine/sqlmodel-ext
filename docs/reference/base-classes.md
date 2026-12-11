@@ -107,6 +107,8 @@ def validate_list(cls, items: Sequence[Any]) -> list[Self]
 
 `ref` 在 Pydantic 里是 schema 的唯一标识：请给不同的 schema 不同的 `ref`，并返回新的 schema，而不是改写拿到的那份。漏报时，行为与不做这项检查时相同。
 
+子类从检查已通过的父类原样继承的字段（注解相同、metadata 相同、作用于它的校验器和序列化器也相同）不再重复判断（参数化的泛型类除外，它的每个字段都判）。因此，子类不重新声明字段、而是用别的方式（例如换一套 `model_config`）改变 Pydantic 生成该字段的方式，这种情况检查也看不到。
+
 **继承场景**：
 
 - `class XxxBase(SQLModelBase)` — 纯数据模型（不建表），用于 API 输入/输出
