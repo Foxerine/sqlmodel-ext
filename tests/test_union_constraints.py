@@ -82,8 +82,7 @@ from sqlmodel_ext import (
     create_subclass_id_mixin,
     query_dependency,
 )
-from sqlmodel_ext.base import classes_with_custom_table_args, optional_dto_registry
-from sqlmodel_ext.mixins.polymorphic import _sti_subclasses_to_register
+from sqlmodel_ext.base import classes_with_custom_table_args, optional_dto_registry, sti_subclasses_to_register
 
 
 type _BoolOrIntAlias = bool | int
@@ -510,7 +509,7 @@ def test_table_sti_jti_rejection_and_clean_state() -> None:
         name: Str64
 
     _UcJtiSubId = create_subclass_id_mixin('uc_jti_root')
-    sti_queue_before = list(_sti_subclasses_to_register)
+    sti_queue_before = list(sti_subclasses_to_register)
     try:
         s_poly = _snap()
         with pytest.raises(TypeError):
@@ -524,7 +523,7 @@ def test_table_sti_jti_rejection_and_clean_state() -> None:
                 x: Annotated[bool | int, Field(ge=10)] = Field(sa_type=JSON)
         assert _snap() == s_poly
     finally:
-        _sti_subclasses_to_register[:] = sti_queue_before
+        sti_subclasses_to_register[:] = sti_queue_before
         SQLModel.metadata.remove(_UcStiRoot.__table__)
         SQLModel.metadata.remove(_UcJtiRoot.__table__)
 
@@ -574,19 +573,19 @@ def test_recursive_pep695_type_aliases_allowed_unless_constrained() -> None:
     ),
 )
 def test_b2_rejected_sti_jti_child_does_not_leak_into_sti_queue() -> None:
-    """B2 (pre-existing): rejected STI subclass must not remain in _sti_subclasses_to_register."""
+    """B2 (pre-existing): rejected STI subclass must not remain in sti_subclasses_to_register."""
     class _UcB2Root(SQLModelBase, UUIDTableBaseMixin, PolymorphicBaseMixin, table=True):
         __tablename__ = 'uc_b2_sti_root'
         name: Str64
 
-    queue_before = list(_sti_subclasses_to_register)
+    queue_before = list(sti_subclasses_to_register)
     try:
         with pytest.raises(TypeError):
             class _UcB2BadChild(_UcB2Root, AutoPolymorphicIdentityMixin, table=True):
                 leaked_col: Annotated[bool | int, Field(ge=10)] = Field(sa_type=JSON)
-        assert _sti_subclasses_to_register == queue_before
+        assert sti_subclasses_to_register == queue_before
     finally:
-        _sti_subclasses_to_register[:] = queue_before
+        sti_subclasses_to_register[:] = queue_before
         SQLModel.metadata.remove(_UcB2Root.__table__)
 
 

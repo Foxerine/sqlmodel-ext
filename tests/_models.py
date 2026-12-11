@@ -2,7 +2,7 @@
 Synthetic STI hierarchy used by regression tests.
 
 Intentionally placed outside any test function so the polymorphic metaclass
-queues the classes onto ``_sti_subclasses_to_register`` at import time. The
+queues the classes onto ``sti_subclasses_to_register`` at import time. The
 conftest fixture drives the two-phase registration and schema creation.
 
 Hierarchy:

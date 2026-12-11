@@ -49,15 +49,12 @@ from sqlmodel_ext.base import (
     CustomTableArg,
     SQLModelBase,
     classes_with_custom_table_args,
+    sti_subclasses_to_register,
 )
 from sqlmodel_ext._type_unwrap import TYPING_UNION
 from sqlmodel_ext.mixins._uuid import uuid7
 
 logger = logging.getLogger(__name__)
-
-# Queue for deferred STI subclass column registration
-# After all models are loaded, call register_sti_columns_for_all_subclasses()
-_sti_subclasses_to_register: list[type] = []
 
 
 # ==================== STI deferred indexes (DeferredIndex) ====================
@@ -177,7 +174,7 @@ def register_sti_columns_for_all_subclasses() -> None:
     Finally creates every ``DeferredIndex``-marked deferred index (resolvable
     only after STI subclass columns are loaded).
     """
-    for cls in _sti_subclasses_to_register:
+    for cls in sti_subclasses_to_register:
         try:
             cls._register_sti_columns()
         except Exception as e:
@@ -210,20 +207,20 @@ def register_sti_column_properties_for_all_subclasses() -> None:
     Adds STI subclass fields as ColumnProperty to the mapper,
     and registers StrEnum field auto-coercion on load/refresh.
     """
-    for cls in _sti_subclasses_to_register:
+    for cls in sti_subclasses_to_register:
         try:
             cls._register_sti_column_properties()
         except Exception as e:
             logger.warning(f"Error registering STI column properties for {cls.__name__}: {e}")
 
     # Register StrEnum field auto-coercion
-    for cls in _sti_subclasses_to_register:
+    for cls in sti_subclasses_to_register:
         try:
             _register_strenum_coercion_for_subclass(cls)
         except Exception as e:
             logger.warning(f"Error registering StrEnum coercion for {cls.__name__}: {e}")
 
-    _sti_subclasses_to_register.clear()
+    sti_subclasses_to_register.clear()
 
 
 def _extract_strenum_type(annotation: Any) -> type[StrEnum] | None:
@@ -508,7 +505,7 @@ class AutoPolymorphicIdentityMixin:
         if 'polymorphic_identity' not in cls.__mapper_args__:
             cls.__mapper_args__['polymorphic_identity'] = identity
 
-        _sti_subclasses_to_register.append(cls)
+        sti_subclasses_to_register.append(cls)
 
     @classmethod
     def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:

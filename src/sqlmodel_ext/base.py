@@ -2679,12 +2679,32 @@ classes_with_custom_table_args: list[tuple[type, list[CustomTableArg]]] = []
 """
 Queue of classes carrying custom ``table_args`` elements: ``(class, [CustomTableArg, ...])``.
 
-Appended by ``__DeclarativeMeta.__new__`` after class creation completes.
+Appended by ``__DeclarativeMeta.__new__`` once ``super().__new__`` returns; removed
+again if ``__new__`` fails afterwards (see ``sti_subclasses_to_register``).
 Downstream infrastructure (e.g. ``mixins.polymorphic._create_sti_deferred_indexes()``)
 scans this queue and consumes entries as needed (dispatching on ``isinstance``).
 
 Internal protocol, not part of the public API: public name only because
 :mod:`sqlmodel_ext.mixins.polymorphic` consumes it across module boundaries.
+"""
+
+
+sti_subclasses_to_register: list[type] = []
+"""
+Queue of STI subclasses whose columns are registered on the parent table later
+(``mixins.polymorphic.register_sti_columns_for_all_subclasses()``).
+
+Appended by ``AutoPolymorphicIdentityMixin.__init_subclass__``, which runs inside
+``super().__new__`` -- before the class is complete, so before a constraint on a
+union or any later step of ``__DeclarativeMeta.__new__`` can reject it. Defined
+here so that ``__DeclarativeMeta.__new__`` can remove what the class queued when
+its creation fails; otherwise registering the columns would add those of a class
+that does not exist to the parent table. Failures in ``__DeclarativeMeta.__init__``
+(SQLAlchemy's mapping) are not undone, as SQLAlchemy keeps its own state of the
+class then.
+
+Internal protocol, not part of the public API: public name only because
+:mod:`sqlmodel_ext.mixins.polymorphic` appends to and consumes it.
 """
 
 
@@ -2937,92 +2957,106 @@ class __DeclarativeMeta(SQLModelMetaclass):
                 if isinstance(_fv, SQLModelFieldInfo):
                     _saved_sqlmodel_fis[_fn] = _fv
 
-        # 6. Call parent __new__
-        result = super().__new__(cls, name, bases, attrs, **kwargs)
+        # 6. Call parent __new__. From here on a class whose creation fails must
+        # leave nothing on the registration queues: ``sti_subclasses_to_register``
+        # is appended inside ``super().__new__`` (before Pydantic completes the
+        # class, so before a constraint on a union can reject it),
+        # ``classes_with_custom_table_args`` right after it, and steps 7-11 can
+        # still raise. Everything appended during this class's creation is dropped
+        # -- including what a class created as a side effect of it appended (none
+        # is known).
+        sti_queued = len(sti_subclasses_to_register)
+        custom_queued = len(classes_with_custom_table_args)
+        try:
+            result = super().__new__(cls, name, bases, attrs, **kwargs)
 
-        # 6.5. Append intercepted CustomTableArg markers to the module-level
-        # queue for downstream infrastructure. The result class is fully
-        # constructed at this point, so consumers can access __table__ etc.
-        _custom_args = attrs.get('__custom_table_args__')
-        if _custom_args:
-            classes_with_custom_table_args.append((result, _custom_args))
+            # 6.5. Append intercepted CustomTableArg markers to the module-level
+            # queue for downstream infrastructure. The result class is fully
+            # constructed at this point, so consumers can access __table__ etc.
+            _custom_args = attrs.get('__custom_table_args__')
+            if _custom_args:
+                classes_with_custom_table_args.append((result, _custom_args))
 
-        # 7. Restore SQLModel FieldInfo attributes discarded by Pydantic and rebuild Columns.
-        # Pydantic FieldInfo uses __slots__, so setattr for SQLModel extensions is silently
-        # ignored. We replace the Pydantic FieldInfo with our saved SQLModelFieldInfo and
-        # rebuild the Column via get_column_from_field().
-        if _saved_sqlmodel_fis:
-            for _fn, _saved_fi in _saved_sqlmodel_fis.items():
-                _current_fi = result.model_fields.get(_fn)
-                if _current_fi is None:
-                    continue
-                _merge_field_info_attrs(_saved_fi, _current_fi)
-                if _saved_fi.default is Undefined and _current_fi.default is not Undefined:
-                    _saved_fi.default = _current_fi.default
-                if _saved_fi.default_factory is None and _current_fi.default_factory is not None:
-                    _saved_fi.default_factory = _current_fi.default_factory
-                result.model_fields[_fn] = _saved_fi
-                _col = get_column_from_field(_saved_fi)
-                setattr(result, _fn, _col)
+            # 7. Restore SQLModel FieldInfo attributes discarded by Pydantic and rebuild Columns.
+            # Pydantic FieldInfo uses __slots__, so setattr for SQLModel extensions is silently
+            # ignored. We replace the Pydantic FieldInfo with our saved SQLModelFieldInfo and
+            # rebuild the Column via get_column_from_field().
+            if _saved_sqlmodel_fis:
+                for _fn, _saved_fi in _saved_sqlmodel_fis.items():
+                    _current_fi = result.model_fields.get(_fn)
+                    if _current_fi is None:
+                        continue
+                    _merge_field_info_attrs(_saved_fi, _current_fi)
+                    if _saved_fi.default is Undefined and _current_fi.default is not Undefined:
+                        _saved_fi.default = _current_fi.default
+                    if _saved_fi.default_factory is None and _current_fi.default_factory is not None:
+                        _saved_fi.default_factory = _current_fi.default_factory
+                    result.model_fields[_fn] = _saved_fi
+                    _col = get_column_from_field(_saved_fi)
+                    setattr(result, _fn, _col)
 
-        # 8. Fix: inherit parent's __sqlmodel_relationships__ for JTI
-        if kwargs.get('table', False):
+            # 8. Fix: inherit parent's __sqlmodel_relationships__ for JTI
+            if kwargs.get('table', False):
+                for base in bases:
+                    if hasattr(base, '__sqlmodel_relationships__'):
+                        for rel_name, rel_info in base.__sqlmodel_relationships__.items():
+                            if rel_name not in result.__sqlmodel_relationships__:
+                                result.__sqlmodel_relationships__[rel_name] = rel_info
+                                if hasattr(base, rel_name):
+                                    base_attr = getattr(base, rel_name)
+                                    setattr(result, rel_name, base_attr)
+
+            # 9. Forbid redefining parent's Relationship fields
             for base in bases:
-                if hasattr(base, '__sqlmodel_relationships__'):
-                    for rel_name, rel_info in base.__sqlmodel_relationships__.items():
-                        if rel_name not in result.__sqlmodel_relationships__:
-                            result.__sqlmodel_relationships__[rel_name] = rel_info
-                            if hasattr(base, rel_name):
-                                base_attr = getattr(base, rel_name)
-                                setattr(result, rel_name, base_attr)
+                parent_relationships = getattr(base, '__sqlmodel_relationships__', {})
+                for rel_name in parent_relationships:
+                    if rel_name in attrs:
+                        raise TypeError(
+                            f"Class {name} cannot redefine parent {base.__name__}'s "
+                            + f"Relationship field '{rel_name}'. "
+                            + f"Modify the relationship in the parent class instead."
+                        )
 
-        # 9. Forbid redefining parent's Relationship fields
-        for base in bases:
-            parent_relationships = getattr(base, '__sqlmodel_relationships__', {})
-            for rel_name in parent_relationships:
-                if rel_name in attrs:
-                    raise TypeError(
-                        f"Class {name} cannot redefine parent {base.__name__}'s "
-                        + f"Relationship field '{rel_name}'. "
-                        + f"Modify the relationship in the parent class instead."
-                    )
+            # 10. Inherit parent field descriptions (use_attribute_docstrings fix)
+            # Pydantic's use_attribute_docstrings parses docstrings from source AST.
+            # When a subclass overrides a field (e.g. UpdateRequest changes `name: str`
+            # to `name: str | None = None`) or ``partial=True`` programmatically
+            # generates annotations, there is no docstring in source → description lost.
+            # Fix: inherit missing descriptions from parent's model_fields via MRO.
+            needs_rebuild = False
+            for fname, finfo in result.model_fields.items():
+                if finfo.description is not None:
+                    continue
+                for parent in result.__mro__[1:]:
+                    parent_fields = getattr(parent, 'model_fields', None)
+                    if parent_fields and fname in parent_fields:
+                        parent_desc = parent_fields[fname].description
+                        if parent_desc is not None:
+                            finfo.description = parent_desc
+                            needs_rebuild = True
+                            break
 
-        # 10. Inherit parent field descriptions (use_attribute_docstrings fix)
-        # Pydantic's use_attribute_docstrings parses docstrings from source AST.
-        # When a subclass overrides a field (e.g. UpdateRequest changes `name: str`
-        # to `name: str | None = None`) or ``partial=True`` programmatically
-        # generates annotations, there is no docstring in source → description lost.
-        # Fix: inherit missing descriptions from parent's model_fields via MRO.
-        needs_rebuild = False
-        for fname, finfo in result.model_fields.items():
-            if finfo.description is not None:
-                continue
-            for parent in result.__mro__[1:]:
-                parent_fields = getattr(parent, 'model_fields', None)
-                if parent_fields and fname in parent_fields:
-                    parent_desc = parent_fields[fname].description
-                    if parent_desc is not None:
-                        finfo.description = parent_desc
+            # 11. Fix: remove Relationship fields from model_fields/__pydantic_fields__
+            relationships = getattr(result, '__sqlmodel_relationships__', {})
+            if relationships:
+                model_fields = getattr(result, 'model_fields', {})
+                pydantic_fields = getattr(result, '__pydantic_fields__', {})
+
+                for rel_name in relationships:
+                    if rel_name in model_fields:
+                        del model_fields[rel_name]
                         needs_rebuild = True
-                        break
+                    if rel_name in pydantic_fields:
+                        del pydantic_fields[rel_name]
+                        needs_rebuild = True
 
-        # 11. Fix: remove Relationship fields from model_fields/__pydantic_fields__
-        relationships = getattr(result, '__sqlmodel_relationships__', {})
-        if relationships:
-            model_fields = getattr(result, 'model_fields', {})
-            pydantic_fields = getattr(result, '__pydantic_fields__', {})
-
-            for rel_name in relationships:
-                if rel_name in model_fields:
-                    del model_fields[rel_name]
-                    needs_rebuild = True
-                if rel_name in pydantic_fields:
-                    del pydantic_fields[rel_name]
-                    needs_rebuild = True
-
-        # Rebuild Pydantic schema (description inheritance or Relationship removal)
-        if needs_rebuild and hasattr(result, 'model_rebuild'):
-            result.model_rebuild(force=True)
+            # Rebuild Pydantic schema (description inheritance or Relationship removal)
+            if needs_rebuild and hasattr(result, 'model_rebuild'):
+                result.model_rebuild(force=True)
+        except BaseException:
+            del sti_subclasses_to_register[sti_queued:]
+            del classes_with_custom_table_args[custom_queued:]
+            raise
 
         # 12. Register partial classes (see ``optional_dto_registry``)
         if is_partial:

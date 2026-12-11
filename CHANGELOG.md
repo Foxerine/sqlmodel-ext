@@ -19,6 +19,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   from 35,050 to 12,180 and the check's time down by about 70%. A subclass that changes how Pydantic generates such a
   field without declaring it again (another `model_config`, say) is not noticed.
 
+### Fixed
+
+- An STI subclass (`AutoPolymorphicIdentityMixin`) whose class creation failed -- e.g. rejected
+  for a value constraint on a union -- stayed queued for column registration, so a process
+  that caught the error and went on (a test, an interactive session) got the columns of a
+  class that does not exist added to the parent table by
+  `register_sti_columns_for_all_subclasses()`. The metaclass now drops what a class queued
+  (on the STI queue and on `classes_with_custom_table_args`) when its creation fails.
+  Failures in SQLAlchemy's mapping step are not undone. The STI queue moved from
+  `sqlmodel_ext.mixins.polymorphic._sti_subclasses_to_register` to
+  `sqlmodel_ext.base.sti_subclasses_to_register` (internal protocol, not public API).
+
 ## [0.5.6]
 
 ### Changed
