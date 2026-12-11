@@ -462,12 +462,21 @@ def test_partial_derived_from_valid_bases_never_false_positives() -> None:
 # ==================== P9: table / STI / JTI rejection & clean state ====================
 
 
+def _sa_registry_has_class(class_name: str) -> bool:
+    """Whether ``SQLModel._sa_registry._managers`` holds a ClassManager for ``class_name``.
+
+    Avoids comparing ``len(SQLModel._sa_registry._managers)`` or ``len(SQLModel._sa_registry.mappers)``:
+    ``_managers`` is a ``WeakKeyDictionary`` whose size shrinks whenever cyclic GC collects
+    unrelated mapped classes from earlier tests.
+    """
+    return any(manager.class_.__name__ == class_name for manager in SQLModel._sa_registry._managers)
+
+
 def test_table_sti_jti_rejection_and_clean_state() -> None:
     """P9: table, STI, JTI reject union constraints; plain table / CustomTableArg / partial leave no residuals."""
-    def _snap() -> tuple[set[str], int, int, int]:
+    def _snap() -> tuple[set[str], int, int]:
         return (
             set(SQLModel.metadata.tables.keys()),
-            len(SQLModel._sa_registry.mappers),
             len(classes_with_custom_table_args),
             len(optional_dto_registry),
         )
@@ -478,6 +487,7 @@ def test_table_sti_jti_rejection_and_clean_state() -> None:
             __tablename__ = 'uc_bad_plain_table'
             x: Annotated[bool | int, Field(ge=10)] = Field(sa_type=JSON)
     assert _snap() == s0
+    assert not _sa_registry_has_class('_BadPlainTable')
 
     with pytest.raises(TypeError):
         class _BadDeferredIdxTable(
@@ -490,6 +500,7 @@ def test_table_sti_jti_rejection_and_clean_state() -> None:
             __tablename__ = 'uc_bad_deferred_idx_table'
             x: Annotated[bool | int, Field(ge=10)] = Field(sa_type=JSON)
     assert _snap() == s0
+    assert not _sa_registry_has_class('_BadDeferredIdxTable')
 
     class _BaseForPartial(SQLModelBase):
         name: Str64
@@ -499,6 +510,7 @@ def test_table_sti_jti_rejection_and_clean_state() -> None:
         class _BadPartial(_BaseForPartial, partial=True):
             x: Annotated[bool | int, Field(ge=10)] = 10
     assert _snap() == s_partial
+    assert not _sa_registry_has_class('_BadPartial')
 
     # STI & JTI bad subclasses also raise TypeError and leave MetaData / mappers clean.
     class _UcStiRoot(SQLModelBase, UUIDTableBaseMixin, PolymorphicBaseMixin, table=True):
@@ -509,6 +521,9 @@ def test_table_sti_jti_rejection_and_clean_state() -> None:
         __tablename__ = 'uc_jti_root'
         name: Str64
 
+    assert _sa_registry_has_class('_UcStiRoot')
+    assert _sa_registry_has_class('_UcJtiRoot')
+
     _UcJtiSubId = create_subclass_id_mixin('uc_jti_root')
     sti_queue_before = list(sti_subclasses_to_register)
     try:
@@ -517,6 +532,7 @@ def test_table_sti_jti_rejection_and_clean_state() -> None:
             class _BadStiChild(_UcStiRoot, AutoPolymorphicIdentityMixin, table=True):
                 x: Annotated[bool | int, Field(ge=10)] = Field(sa_type=JSON)
         assert _snap() == s_poly
+        assert not _sa_registry_has_class('_BadStiChild')
         assert sti_subclasses_to_register == sti_queue_before
 
         with pytest.raises(TypeError):
@@ -524,6 +540,7 @@ def test_table_sti_jti_rejection_and_clean_state() -> None:
                 __tablename__ = 'uc_bad_jti_child'
                 x: Annotated[bool | int, Field(ge=10)] = Field(sa_type=JSON)
         assert _snap() == s_poly
+        assert not _sa_registry_has_class('_BadJtiChild')
         assert sti_subclasses_to_register == sti_queue_before
     finally:
         sti_subclasses_to_register[:] = sti_queue_before
@@ -10476,10 +10493,11 @@ def test_b1_init_pre_mapping_relationship_failure_does_not_leak_queues() -> None
         custom_after_good = list(classes_with_custom_table_args)
         assert _RbB1GoodStiChild in sti_after_good
         assert any(cls is _RbB1StiRoot for cls, _ in custom_after_good)
+        assert _sa_registry_has_class('_RbB1StiRoot')
+        assert _sa_registry_has_class('_RbB1GoodStiChild')
 
         # 1. Root table with DeferredIndex fails in _setup_relationships() before DeclarativeMeta.__init__
         tables_before = set(SQLModel.metadata.tables)
-        managers_before = len(SQLModel._sa_registry._managers)
         with pytest.raises(NoInspectionAvailable):
             class _RbBadRootRel(
                 SQLModelBase,
@@ -10492,17 +10510,16 @@ def test_b1_init_pre_mapping_relationship_failure_does_not_leak_queues() -> None
                 items: list[_NotATableDto] = Relationship(link_model=_NotATableDto)
 
         assert set(SQLModel.metadata.tables) == tables_before
-        assert len(SQLModel._sa_registry._managers) == managers_before
+        assert not _sa_registry_has_class('_RbBadRootRel')
         assert classes_with_custom_table_args == custom_after_good
 
         # 2. STI child fails in own_rels setup before registry.map_imperatively
-        managers_before = len(SQLModel._sa_registry._managers)
         with pytest.raises(NoInspectionAvailable):
             class _RbB1BadStiRel(_RbB1StiRoot, AutoPolymorphicIdentityMixin, table=True):
                 leaked_sti_init_col: Str64 = ''
                 items: list[_NotATableDto] = Relationship(link_model=_NotATableDto)
 
-        assert len(SQLModel._sa_registry._managers) == managers_before
+        assert not _sa_registry_has_class('_RbB1BadStiRel')
         assert sti_subclasses_to_register == sti_after_good
 
         # 3. JTI child fails in _setup_relationships() before DeclarativeMeta.__init__
@@ -10511,15 +10528,15 @@ def test_b1_init_pre_mapping_relationship_failure_does_not_leak_queues() -> None
             name: Str64
 
         created_tables.append(_RbB1JtiRoot.__table__)  # pyright: ignore[reportAttributeAccessIssue]
+        assert _sa_registry_has_class('_RbB1JtiRoot')
         _RbB1JtiSubId = create_subclass_id_mixin('rb_b1_jti_root')
-        managers_before = len(SQLModel._sa_registry._managers)
         with pytest.raises(NoInspectionAvailable):
             class _RbB1BadJtiRel(_RbB1JtiSubId, _RbB1JtiRoot, AutoPolymorphicIdentityMixin, table=True):
                 __tablename__ = 'rb_b1_bad_jti_rel'
                 leaked_jti_init_col: Str64 = ''
                 items: list[_NotATableDto] = Relationship(link_model=_NotATableDto)
 
-        assert len(SQLModel._sa_registry._managers) == managers_before
+        assert not _sa_registry_has_class('_RbB1BadJtiRel')
         assert sti_subclasses_to_register == sti_after_good
 
         # 4. End-to-end Phase 1 registration: succeeds without RuntimeError, materializes valid
