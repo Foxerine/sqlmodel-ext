@@ -10168,6 +10168,167 @@ def test_skip_inherited_overridden_field_serializer_return_type_rejected() -> No
                 return v
 
 
+def test_skip_inherited_final_review_guards() -> None:
+    """Additional guards: metadata order, MI base lookup & mixins, cross-kind serializer override, non-field places, multi-level & validator skip."""
+    # 1. Reordered identical metadata objects on T | None: constraint before validator (valid) -> behind validator (invalid)
+    shared_ge = at.Ge(1)
+    shared_bv = BeforeValidator(lambda v: v)
+
+    class _OrderBase(SQLModelBase):
+        n: Annotated[int | None, shared_ge, shared_bv] = None
+
+    with pytest.raises(TypeError, match=r'_OrderChild\.n attaches the constraint'):
+        class _OrderChild(_OrderBase):
+            n: Annotated[int | None, shared_bv, shared_ge] = None
+
+    # 2. Multi-level skip, model_rebuild(force=True) skip, and unchanged @field_validator / instance @field_serializer skip
+    calls = 0
+
+    class _Hook:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            nonlocal calls
+            calls += 1
+            return handler(source)
+
+    hook = _Hook()
+
+    class _GrandParent(SQLModelBase):
+        x: Annotated[int, hook]
+
+        @field_validator('x', mode='after')
+        @classmethod
+        def _val_x(cls, v: int) -> int:
+            return v
+
+        @field_serializer('x')
+        def _ser_x(self, v: int) -> int:
+            return v
+
+    assert calls == 3  # sa_type + Pydantic + _ConstraintRecorder
+
+    class _Parent(_GrandParent):
+        pass
+
+    assert calls == 4  # unchanged validator & instance serializer hit skip path (even when 2.14 copies info)
+
+    class _Child(_Parent):
+        pass
+
+    assert calls == 5
+    _ = _Child.model_rebuild(force=True)
+    assert calls == 6  # forced rebuild still skips unchanged inherited field
+    assert _Child(x=2).x == 2
+
+    # 3. Multiple inheritance: field only on second base (skip when valid SQLModelBase; reject when plain BaseModel or incomplete)
+    class _NoXBase(SQLModelBase):
+        other: int = 1
+
+    class _SecondGoodBase(_NoXBase, _GrandParent):
+        pass
+
+    assert calls == 7  # skipped from second base
+    assert _SecondGoodBase(x=3).x == 3
+
+    class _PlainBadX(BaseModel):
+        x: Annotated[bool | int, PydanticField(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SecondPlainBad\.x attaches the constraint'):
+        class _SecondPlainBad(_NoXBase, _PlainBadX):
+            pass
+
+    class _DeferredBadX(SQLModelBase):
+        model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, PydanticField(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_SecondDeferredBad\.x attaches the constraint'):
+        class _SecondDeferredBad(_NoXBase, _DeferredBadX):
+            model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=False)
+
+    # 4. MI mixin overrides @field_serializer without re-decorating; second base contributes bad @field_serializer
+    class _BadSerMixin:
+        def _ser_x(self, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+            return v
+
+    with pytest.raises(TypeError, match=r'_MixinOverrideSer\.x attaches the constraint'):
+        class _MixinOverrideSer(_BadSerMixin, _GrandParent):
+            pass
+
+    class _PlainSerBase(BaseModel):
+        @field_serializer('x', check_fields=False)
+        def _extra_ser(self, v: Any) -> Annotated[bool | int, PydanticField(ge=1)]:
+            return v
+
+    class _SimpleXBase(SQLModelBase):
+        x: int
+
+    with pytest.raises(TypeError, match=r'_SecondBaseBadSer\.x attaches the constraint'):
+        class _SecondBaseBadSer(_SimpleXBase, _PlainSerBase):
+            pass
+
+    # 5. Cross-kind serializer overrides (classmethod <-> instance) & return_type override/drop
+    class _ClsSerBase(SQLModelBase):
+        x: int
+
+        @field_serializer('x')
+        @classmethod
+        def ser(cls, v: int) -> int:
+            return v
+
+    with pytest.raises(TypeError, match=r'_ClsToInst\.x attaches the constraint'):
+        class _ClsToInst(_ClsSerBase):
+            def ser(self, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    with pytest.raises(TypeError, match=r'_InstToCls\.x attaches the constraint'):
+        class _InstToCls(_GrandParent):
+            @classmethod
+            def _ser_x(cls, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    class _RetTypeBase(SQLModelBase):
+        x: int
+
+        @field_serializer('x', return_type=int)
+        def ser(self, v: int) -> Any:
+            return v
+
+    with pytest.raises(TypeError, match=r'_RetTypeBad\.x attaches the constraint'):
+        class _RetTypeBad(_RetTypeBase):
+            @field_serializer('x', return_type=Annotated[bool | int, PydanticField(ge=1)])
+            @typing.override
+            def ser(self, v: int) -> Any:
+                return v
+
+    with pytest.raises(TypeError, match=r'_RetTypeDropped\.x attaches the constraint'):
+        class _RetTypeDropped(_RetTypeBase):
+            @field_serializer('x')
+            @typing.override
+            def ser(self, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    # 6. Non-field places still checked when every field is skipped
+    with pytest.raises(TypeError, match=r'_SkipFieldsBadCF\.cf attaches the constraint'):
+        class _SkipFieldsBadCF(_SimpleXBase):
+            @computed_field
+            @property
+            def cf(self) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return 1
+
+    with pytest.raises(TypeError, match=r'_SkipFieldsBadMS\.mser attaches the constraint'):
+        class _SkipFieldsBadMS(_SimpleXBase):
+            @model_serializer
+            def mser(self) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return 1
+
+    with pytest.raises(TypeError, match=r'_SkipFieldsBadExtra\.__pydantic_extra__ attaches the constraint'):
+        class _SkipFieldsBadExtra(_SimpleXBase):
+            model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(extra='allow')
+            __pydantic_extra__: dict[str, Annotated[bool | int, PydanticField(ge=1)]]
+
+
+
 
 
 
