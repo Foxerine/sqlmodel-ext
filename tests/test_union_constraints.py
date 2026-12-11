@@ -10116,6 +10116,57 @@ def test_skip_inherited_overridden_field_serializer_return_type_rejected() -> No
             def ser_x(cls, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
                 return v
 
+    with pytest.raises(TypeError, match=r'_ClsSerPlainOverride\.x attaches the constraint'):
+        class _ClsSerPlainOverride(_ClsSerBase):
+            @classmethod
+            @typing.override
+            def ser_x(cls, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    # 5. @staticmethod @field_serializer: inherited unchanged still skipped, plain/redecorated override rejected
+    stat_calls = 0
+
+    class _StatSerHook:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            nonlocal stat_calls
+            stat_calls += 1
+            return handler(source)
+
+    _stat_hook = _StatSerHook()
+
+    class _StatSerBase(SQLModelBase):
+        x: Annotated[int, _stat_hook]
+
+        @field_serializer('x')
+        @staticmethod
+        def ser_x(v: int) -> int:
+            return v
+
+    assert stat_calls == 3
+
+    class _StatSerSame(_StatSerBase):
+        pass
+
+    assert stat_calls == 4
+    assert _StatSerSame(x=1).x == 1
+
+    with pytest.raises(TypeError, match=r'_StatSerOverridden\.x attaches the constraint'):
+        class _StatSerOverridden(_StatSerBase):
+            @field_serializer('x')
+            @staticmethod
+            @typing.override
+            def ser_x(v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    with pytest.raises(TypeError, match=r'_StatSerPlainOverride\.x attaches the constraint'):
+        class _StatSerPlainOverride(_StatSerBase):
+            @staticmethod
+            @typing.override
+            def ser_x(v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
 
 
 
