@@ -761,13 +761,27 @@ def _same_objects(first: Sequence[object], second: Sequence[object]) -> bool:
     return len(first) == len(second) and all(one is other for one, other in zip(first, second, strict=True))
 
 
-def _field_decorators(model: type[BaseModel], name: str) -> list[tuple[str, object]]:
-    """The validators and serializers Pydantic applies to ``model``'s field ``name`` (``_common_field_schema``), by name and decorator info."""
+def _field_decorators(model: type[BaseModel], name: str) -> list[tuple[str, object, object]]:
+    """
+    The validators and serializers Pydantic applies to ``model``'s field ``name`` (``_common_field_schema``), by name and decorator info.
+
+    A serializer comes with its function too: without ``return_type`` Pydantic
+    generates the schema of the function's return annotation, so a subclass
+    overriding it changes the field's schema with the info unchanged. A
+    validator's function does not enter the schema.
+    """
     decorators = model.__pydantic_decorators__
     return [
-        *((decorator.cls_var_name, decorator.info) for decorator in filter_field_decorator_info_by_field(decorators.validators.values(), name)),
-        *((decorator.cls_var_name, decorator.info) for decorator in filter_field_decorator_info_by_field(decorators.field_validators.values(), name)),
-        *((decorator.cls_var_name, decorator.info) for decorator in filter_field_decorator_info_by_field(decorators.field_serializers.values(), name)),
+        *((decorator.cls_var_name, decorator.info, None) for decorator in filter_field_decorator_info_by_field(decorators.validators.values(), name)),
+        *((decorator.cls_var_name, decorator.info, None) for decorator in filter_field_decorator_info_by_field(decorators.field_validators.values(), name)),
+        *(
+            (
+                decorator.cls_var_name,
+                decorator.info,
+                decorator.func.__func__ if isinstance(decorator.func, types.MethodType) else decorator.func,
+            )
+            for decorator in filter_field_decorator_info_by_field(decorators.field_serializers.values(), name)
+        ),
     ]
 
 
