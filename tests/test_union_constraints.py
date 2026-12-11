@@ -10536,16 +10536,215 @@ def test_b1_init_pre_mapping_relationship_failure_does_not_leak_queues() -> None
             SQLModel.metadata.remove(tbl)
 
 
+def test_final_review_mapping_abstract_baseexc_and_rebuild_paths() -> None:
+    """Cover SA mapping failures, abstract STI intermediate classes, BaseException, in-place queue identity, and model_rebuild()."""
+    from abc import ABC
 
+    from sqlalchemy import Index
+    from sqlalchemy.exc import ConstraintColumnNotFoundError
 
+    import sqlmodel_ext.base as base_mod
+    import sqlmodel_ext.mixins.polymorphic as poly_mod
 
+    class _CustomBaseExc(BaseException):
+        pass
 
+    sti_before = list(sti_subclasses_to_register)
+    custom_before = list(classes_with_custom_table_args)
+    opt_before = list(optional_dto_registry)
+    tables_before = set(SQLModel.metadata.tables)
+    try:
+        assert base_mod.sti_subclasses_to_register is poly_mod.sti_subclasses_to_register
+        assert base_mod.classes_with_custom_table_args is poly_mod.classes_with_custom_table_args
 
+        class _RbFinRoot(
+            SQLModelBase,
+            UUIDTableBaseMixin,
+            PolymorphicBaseMixin,
+            table=True,
+            table_args=(DeferredIndex('ix_rb_fin_good', 'good_mid_col'),),
+        ):
+            __tablename__ = 'rb_fin_sti_root'
+            name: Str64
 
+        # Valid abstract intermediate STI class + concrete grandchild
+        class _RbFinAbstractMid(
+            _RbFinRoot,
+            AutoPolymorphicIdentityMixin,
+            ABC,
+            table=True,
+            polymorphic_abstract=True,
+        ):
+            good_mid_col: Str64 = 'mid'
 
+        class _RbFinGrandchild(_RbFinAbstractMid, AutoPolymorphicIdentityMixin, table=True):
+            good_grand_col: Str64 = 'grand'
 
+        # Valid STI child with a forward-referenced field resolved later via model_rebuild()
+        class _RbFinForwardChild(_RbFinRoot, AutoPolymorphicIdentityMixin, table=True):
+            forward_meta: '_RbFinForwardDto | None' = Field(default=None, sa_type=JSON)  # pyright: ignore[reportUndefinedVariable]
 
+        class _RbFinForwardDto(SQLModelBase):
+            tag: Str64
 
+        assert _RbFinForwardChild.model_rebuild(_types_namespace={'_RbFinForwardDto': _RbFinForwardDto}) is True
 
+        # Valid JTI root for JTI SQLAlchemy mapping failure test
+        class _RbFinJtiRoot(SQLModelBase, UUIDTableBaseMixin, PolymorphicBaseMixin, table=True):
+            __tablename__ = 'rb_fin_jti_root'
+            name: Str64
 
+        _RbFinJtiSubId = create_subclass_id_mixin('rb_fin_jti_root')
+
+        sti_after_valid = list(sti_subclasses_to_register)
+        custom_after_valid = list(classes_with_custom_table_args)
+        assert _RbFinAbstractMid in sti_after_valid
+        assert _RbFinGrandchild in sti_after_valid
+        assert _RbFinForwardChild in sti_after_valid
+        assert any(cls is _RbFinRoot for cls, _ in custom_after_valid)
+
+        # 1. Root table failing INSIDE SQLAlchemy DeclarativeMeta.__init__ (invalid Index column)
+        with pytest.raises(ConstraintColumnNotFoundError):
+            class _RbFinBadRootSa(
+                SQLModelBase,
+                UUIDTableBaseMixin,
+                PolymorphicBaseMixin,
+                table=True,
+                table_args=(
+                    Index('ix_rb_fin_missing', 'nonexistent_col'),
+                    DeferredIndex('ix_rb_fin_bad_root_def', 'name'),
+                ),
+            ):
+                __tablename__ = 'rb_fin_bad_root_sa'
+                name: Str64
+
+        assert classes_with_custom_table_args == custom_after_valid
+        assert base_mod.classes_with_custom_table_args is poly_mod.classes_with_custom_table_args
+
+        # 2. STI child with BOTH AutoPolymorphicIdentityMixin and DeferredIndex failing INSIDE registry.map_imperatively
+        with pytest.raises(TypeError, match='unhashable'):
+            class _RbFinBadStiMap(
+                _RbFinRoot,
+                AutoPolymorphicIdentityMixin,
+                table=True,
+                polymorphic_identity=[],  # pyright: ignore[reportArgumentType]
+                table_args=(DeferredIndex('ix_rb_fin_bad_sti_def', 'leaked_map_col'),),
+            ):
+                leaked_map_col: Str64 = ''
+
+        assert sti_subclasses_to_register == sti_after_valid
+        assert classes_with_custom_table_args == custom_after_valid
+        assert base_mod.sti_subclasses_to_register is poly_mod.sti_subclasses_to_register
+        assert base_mod.classes_with_custom_table_args is poly_mod.classes_with_custom_table_args
+
+        # 3. JTI child with BOTH AutoPolymorphicIdentityMixin and DeferredIndex failing INSIDE DeclarativeMeta.__init__
+        with pytest.raises(ConstraintColumnNotFoundError):
+            class _RbFinBadJtiSa(
+                _RbFinJtiSubId,
+                _RbFinJtiRoot,
+                AutoPolymorphicIdentityMixin,
+                table=True,
+                table_args=(
+                    Index('ix_rb_fin_jti_missing', 'nonexistent_jti_col'),
+                    DeferredIndex('ix_rb_fin_bad_jti_def', 'leaked_jti_map_col'),
+                ),
+            ):
+                __tablename__ = 'rb_fin_bad_jti_sa'
+                leaked_jti_map_col: Str64 = ''
+
+        assert sti_subclasses_to_register == sti_after_valid
+        assert classes_with_custom_table_args == custom_after_valid
+
+        # 4. Abstract intermediate STI class failing in __new__ (union constraint) and in __init__ (map_imperatively)
+        with pytest.raises(TypeError, match='attaches the constraint'):
+            class _RbFinBadAbsNew(
+                _RbFinRoot,
+                AutoPolymorphicIdentityMixin,
+                ABC,
+                table=True,
+                polymorphic_abstract=True,
+                table_args=(DeferredIndex('ix_rb_fin_bad_abs_new', 'leaked_abs_new_col'),),
+            ):
+                leaked_abs_new_col: Annotated[bool | int, Field(ge=1)] = Field(sa_type=JSON)
+
+        assert sti_subclasses_to_register == sti_after_valid
+        assert classes_with_custom_table_args == custom_after_valid
+
+        with pytest.raises(TypeError, match='unhashable'):
+            class _RbFinBadAbsInit(
+                _RbFinRoot,
+                AutoPolymorphicIdentityMixin,
+                ABC,
+                table=True,
+                polymorphic_abstract=True,
+                polymorphic_identity=[],  # pyright: ignore[reportArgumentType]
+                table_args=(DeferredIndex('ix_rb_fin_bad_abs_init', 'leaked_abs_init_col'),),
+            ):
+                leaked_abs_init_col: Str64 = ''
+
+        assert sti_subclasses_to_register == sti_after_valid
+        assert classes_with_custom_table_args == custom_after_valid
+
+        # 5. BaseException (non-Exception) in __new__ via mixin __init_subclass__ after AutoPolymorphicIdentityMixin
+        class _RaisingBaseExcMixin:
+            def __init_subclass__(cls, **kwargs: Any) -> None:
+                super().__init_subclass__(**kwargs)
+                raise _CustomBaseExc('abort in __new__')
+
+        with pytest.raises(_CustomBaseExc):
+            class _RbFinBaseExcNew(_RaisingBaseExcMixin, _RbFinRoot, AutoPolymorphicIdentityMixin, table=True):
+                leaked_baseexc_new_col: Str64 = ''
+
+        assert sti_subclasses_to_register == sti_after_valid
+        assert classes_with_custom_table_args == custom_after_valid
+
+        # 6. BaseException (non-Exception) in __init__ (inside registry.map_imperatively hashing polymorphic_identity)
+        class _AbortIdentity:
+            def __hash__(self) -> int:
+                raise _CustomBaseExc('abort in __init__')
+
+        with pytest.raises(_CustomBaseExc):
+            class _RbFinBaseExcInit(
+                _RbFinRoot,
+                AutoPolymorphicIdentityMixin,
+                table=True,
+                polymorphic_identity=_AbortIdentity(),  # pyright: ignore[reportArgumentType]
+                table_args=(DeferredIndex('ix_rb_fin_baseexc_init', 'leaked_baseexc_init_col'),),
+            ):
+                leaked_baseexc_init_col: Str64 = ''
+
+        assert sti_subclasses_to_register == sti_after_valid
+        assert classes_with_custom_table_args == custom_after_valid
+
+        # 7. Valid partial=True class still registers on optional_dto_registry
+        class _RbFinPartialBase(SQLModelBase):
+            title: Str64
+
+        class _RbFinGoodPartial(_RbFinPartialBase, partial=True):
+            pass
+
+        assert _RbFinGoodPartial in optional_dto_registry
+
+        # 8. End-to-end Phase 1 registration via polymorphic consumer
+        register_sti_columns_for_all_subclasses()
+        assert 'good_mid_col' in _RbFinRoot.__table__.c  # pyright: ignore[reportAttributeAccessIssue]
+        assert 'good_grand_col' in _RbFinRoot.__table__.c  # pyright: ignore[reportAttributeAccessIssue]
+        assert 'forward_meta' in _RbFinRoot.__table__.c  # pyright: ignore[reportAttributeAccessIssue]
+        assert any(ix.name == 'ix_rb_fin_good' for ix in _RbFinRoot.__table__.indexes)  # pyright: ignore[reportAttributeAccessIssue]
+        for leaked in (
+            'leaked_map_col',
+            'leaked_abs_new_col',
+            'leaked_abs_init_col',
+            'leaked_baseexc_new_col',
+            'leaked_baseexc_init_col',
+        ):
+            assert leaked not in _RbFinRoot.__table__.c  # pyright: ignore[reportAttributeAccessIssue]
+        assert 'leaked_jti_map_col' not in _RbFinJtiRoot.__table__.c  # pyright: ignore[reportAttributeAccessIssue]
+    finally:
+        sti_subclasses_to_register[:] = sti_before
+        classes_with_custom_table_args[:] = custom_before
+        optional_dto_registry[:] = opt_before
+        for name in list(SQLModel.metadata.tables):
+            if name not in tables_before:
+                SQLModel.metadata.remove(SQLModel.metadata.tables[name])
 
