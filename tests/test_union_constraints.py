@@ -6924,14 +6924,6 @@ def test_final16_r2_supplemental_guards() -> None:
             __pydantic_extra__: dict[str, Annotated[int, _MakeIntRef('f16-r2-ef'), BeforeValidator(lambda v: v), Field(ge=1)]]
             a: Annotated[int, _MakeUnionRef('f16-r2-ef')]
 
-    # 2. Inherited field + child cross-field ref overwrite
-    class _BaseRef(SQLModelBase):
-        a: Annotated[int, _MakeIntRef('f16-r2-inh'), BeforeValidator(lambda v: v), Field(ge=1)]
-
-    with pytest.raises(TypeError, match=r'_ChildRef\.a attaches the constraint'):
-        class _ChildRef(_BaseRef):
-            b: Annotated[int, _MakeUnionRef('f16-r2-inh')]
-
     # 3. B2 multi-child value chains: json-or-python and chain branch mutated in place
     class _WrapJopNullable:
         def __get_pydantic_core_schema__(
@@ -9783,6 +9775,347 @@ def test_final21_normal_breadth_guards() -> None:
             bad: Annotated[bool | int, Field(ge=1)] = Field(sa_type=JSON)
 
     assert bad_table_name not in SQLModel.metadata.tables
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        'Known boundary (2026-12-10 Q1=B): hook writing a fixed ref overwritten by a '
+        'child field while the parent field is inherited unchanged (skipped by _checked_on_base).'
+    ),
+)
+def test_final16_r2_inherited_cross_field_ref_overwrite_known_boundary() -> None:
+    """Q1=B boundary: inherited field with fixed ref overwritten by a child field."""
+    class _MakeIntRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.int_schema(ref=self._ref)
+
+    class _MakeUnionRef:
+        def __init__(self, ref: str) -> None:
+            self._ref: str = ref
+
+        def __get_pydantic_core_schema__(
+            self, _source: Any, _handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return core_schema.union_schema([core_schema.int_schema(), core_schema.str_schema()], ref=self._ref)
+
+    class _BaseRef(SQLModelBase):
+        a: Annotated[int, _MakeIntRef('f16-r2-inh'), BeforeValidator(lambda v: v), Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_ChildRef\.a attaches the constraint'):
+        class _ChildRef(_BaseRef):
+            b: Annotated[int, _MakeUnionRef('f16-r2-inh')]
+
+
+def test_skip_inherited_unchanged_fields_guards() -> None:
+    """Guards for skipping unchanged inherited fields and re-judging every changed/unchecked condition."""
+    # 1. Positive skip verification via schema-generation counter (pure black-box):
+    #    Base runs Pydantic build + recorder check (2 calls); unchanged Child only runs Pydantic build (+1, not +2).
+    calls = 0
+
+    class _CountHook:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            nonlocal calls
+            calls += 1
+            return handler(source)
+
+    _count_hook = _CountHook()
+
+    class _CountBase(SQLModelBase):
+        x: Annotated[int, _count_hook]
+
+    assert calls == 3  # 1 (sa_type extraction) + 1 (Pydantic) + 1 (_ConstraintRecorder)
+
+    class _CountChild(_CountBase):
+        y: int = 1
+
+    assert calls == 4  # +1 (Pydantic only; _ConstraintRecorder skipped x)
+    assert _CountChild(x=5).x == 5
+
+    # 2. Subclass adds @field_validator with bad json_schema_input_type on inherited field -> must still check
+    class _ValidBase(SQLModelBase):
+        x: int
+        y: str = 'ok'
+
+    with pytest.raises(TypeError, match=r'_AddFieldVal\.x attaches the constraint'):
+        class _AddFieldVal(_ValidBase):
+            @field_validator('x', mode='before', json_schema_input_type=Annotated[bool | int, PydanticField(ge=1)])
+            @classmethod
+            def _val_x(cls, v: Any) -> Any:
+                return v
+
+    # 3. Subclass adds @field_serializer with bad return type on inherited field -> must still check
+    with pytest.raises(TypeError, match=r'_AddFieldSer\.x attaches the constraint'):
+        class _AddFieldSer(_ValidBase):
+            @field_serializer('x')
+            def _ser_x(self, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    # 4. Subclass adds wildcard '*' validator / serializer -> must still check inherited fields
+    with pytest.raises(TypeError, match=r'_AddWildVal\.x attaches the constraint'):
+        class _AddWildVal(_ValidBase):
+            @field_validator('*', mode='before', json_schema_input_type=Annotated[bool | int, PydanticField(ge=1)])
+            @classmethod
+            def _val_all(cls, v: Any) -> Any:
+                return v
+
+    with pytest.raises(TypeError, match=r'_AddWildSer\.x attaches the constraint'):
+        class _AddWildSer(_ValidBase):
+            @field_serializer('*')
+            def _ser_all(self, v: Any) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    # 5. Parametrized generic (non-empty get_model_typevars_map) with identical annotation/metadata/decorators -> must check
+    _T = TypeVar('_T')
+
+    class _ResolveT:
+        def __get_pydantic_core_schema__(
+            self, _source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            return handler.generate_schema(typing.ForwardRef('_T'))
+
+    class _GenBase(SQLModelBase, Generic[_T]):
+        x: Annotated[int, _ResolveT(), PydanticField(ge=1)]
+
+    _ = _GenBase.model_rebuild(_types_namespace={'_T': _T})
+    assert _GenBase.__pydantic_complete__ is True
+
+    class _GenParam(_GenBase[Any]):
+        model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=True)
+
+    setattr(_GenParam, '__pydantic_generic_metadata__', {'origin': _GenBase, 'args': (bool | int,), 'parameters': ()})
+    with pytest.raises(TypeError, match=r'_GenParam\.x attaches the constraint'):
+        _ = _GenParam.model_rebuild(_types_namespace={'_T': _T})
+
+    # 6. Base with defer_build=True (not yet complete) -> child completes and must check
+    class _DeferredBadBase(SQLModelBase):
+        model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=True)
+        x: Annotated[bool | int, PydanticField(ge=1)]
+
+    assert _DeferredBadBase.__pydantic_complete__ is False
+    with pytest.raises(TypeError, match=r'_ChildOfDeferred\.x attaches the constraint'):
+        class _ChildOfDeferred(_DeferredBadBase):
+            model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=False)
+
+    # 7. Base rejected on model_rebuild() -> __pydantic_complete__ stays False -> child must still check
+    with pytest.raises(TypeError, match=r'_DeferredBadBase\.x attaches the constraint'):
+        _ = _DeferredBadBase.model_rebuild()
+    assert _DeferredBadBase.__pydantic_complete__ is False
+    with pytest.raises(TypeError, match=r'_ChildAfterReject\.x attaches the constraint'):
+        class _ChildAfterReject(_DeferredBadBase):
+            model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=False)
+
+    # 8. Base incomplete due to unresolved forward ref -> child resolves only other field -> must check inherited bad field
+    class _UnresolvedBase(SQLModelBase):
+        bad: Annotated[bool | int, PydanticField(ge=1)]
+        later: '_NeverDefinedSkipTestRef'  # pyright: ignore[reportUndefinedVariable]
+
+    assert _UnresolvedBase.__pydantic_complete__ is False
+    with pytest.raises(TypeError, match=r'_ChildResolvingOther\.bad attaches the constraint'):
+        class _ChildResolvingOther(_UnresolvedBase):
+            later: int
+
+    # 9. Non-SQLModelBase parent (plain BaseModel & plain SQLModel) -> SQLModelBase subclass must check
+    class _PlainPydanticBad(BaseModel):
+        x: Annotated[bool | int, PydanticField(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_FromPlainBaseModel\.x attaches the constraint'):
+        class _FromPlainBaseModel(_PlainPydanticBad, SQLModelBase):
+            pass
+
+    class _PlainSQLModelBad(SQLModel):
+        x: Annotated[bool | int, Field(ge=1)]
+
+    with pytest.raises(TypeError, match=r'_FromPlainSQLModel\.x attaches the constraint'):
+        class _FromPlainSQLModel(_PlainSQLModelBad, SQLModelBase):
+            pass
+
+    # 10. Multiple inheritance takes leftmost base in model.__bases__
+    class _GoodSMBase(SQLModelBase):
+        x: int
+
+    with pytest.raises(TypeError, match=r'_LeftBadMI\.x attaches the constraint'):
+        class _LeftBadMI(_PlainPydanticBad, _GoodSMBase):
+            pass
+
+    with pytest.raises(TypeError, match=r'_LeftDeferredMI\.x attaches the constraint'):
+        class _LeftDeferredMI(_DeferredBadBase, _GoodSMBase):
+            model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=False)
+
+    class _LeftGoodMI(_GoodSMBase, _PlainPydanticBad):
+        pass
+
+    assert _LeftGoodMI(x=3).x == 3
+
+    # 11. Redeclared fields:
+    # 11a. Same annotation, new constraint metadata -> kills _same_objects mutation
+    class _UnionNoConstraintBase(SQLModelBase):
+        u: bool | int
+
+    with pytest.raises(TypeError, match=r'_AddMetaSameAnn\.u attaches the constraint'):
+        class _AddMetaSameAnn(_UnionNoConstraintBase):
+            u: Annotated[bool | int, PydanticField(ge=1)]
+
+    # 11b. Different annotation, exact same metadata object -> kills annotation == mutation
+    shared_ge = at.Ge(1)
+
+    class _IntSharedMetaBase(SQLModelBase):
+        v: Annotated[int, shared_ge]
+
+    with pytest.raises(TypeError, match=r'_DiffAnnSameMeta\.v attaches the constraint'):
+        class _DiffAnnSameMeta(_IntSharedMetaBase):
+            v: Annotated[bool | int, shared_ge]
+
+    # 11c. Redeclared same nullable annotation adding BeforeValidator + constraint -> must check
+    class _NullableBase(SQLModelBase):
+        n: int | None = None
+
+    with pytest.raises(TypeError, match=r'_RedeclareNullableBad\.n attaches the constraint'):
+        class _RedeclareNullableBad(_NullableBase):
+            n: Annotated[int | None, BeforeValidator(lambda v: v), PydanticField(ge=1)] = None
+
+    # 12. partial=True, table=True (STI/JTI), model_rebuild() paths
+    class _PatchBase(SQLModelBase):
+        a: Annotated[int | None, PydanticField(ge=1)] = None
+        b: Str64
+
+    class _PatchDto(_PatchBase, partial=True):
+        pass
+
+    class _PatchSub(_PatchDto):
+        extra_f: int = 1
+
+    assert _PatchSub().a is Unset
+
+    with pytest.raises(TypeError, match=r'_PatchBadSer\.b attaches the constraint'):
+        class _PatchBadSer(_PatchBase, partial=True):
+            @field_serializer('b')
+            def _ser_b(self, v: Any) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    class _StiRoot(SQLModelBase, table=True, table_name='skip_inh_sti_root', polymorphic_on='kind', polymorphic_identity='root'):
+        id: int | None = Field(default=None, primary_key=True)
+        kind: str
+        title: Str64
+
+    class _StiChild(_StiRoot, table=True, polymorphic_identity='child'):
+        note: str = ''
+
+    assert _StiChild(kind='child', title='ok').note == ''
+
+    with pytest.raises(TypeError, match=r'_StiBadChild\.kind attaches the constraint'):
+        class _StiBadChild(_StiRoot, table=True, polymorphic_identity='bad_child'):
+            @field_serializer('kind')
+            def _ser_kind(self, _v: str) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return 1
+
+    class _JtiRoot(SQLModelBase, table=True, table_name='skip_inh_jti_root', polymorphic_on='kind', polymorphic_identity='root'):
+        id: int | None = Field(default=None, primary_key=True)
+        kind: str
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings('ignore', message='Field name "id" in "_JtiChild" shadows an attribute', category=UserWarning)
+
+        class _JtiChild(_JtiRoot, table=True, table_name='skip_inh_jti_child', polymorphic_identity='child'):
+            id: int | None = Field(default=None, foreign_key='skip_inh_jti_root.id', primary_key=True)
+            extra_col: int = 0
+
+    assert _JtiChild(kind='child').extra_col == 0
+
+    class _RebuildChild(_ValidBase):
+        model_config: typing.ClassVar[SQLModelExtConfig] = SQLModelExtConfig(defer_build=True)
+
+        @field_serializer('x')
+        def _ser_x(self, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+            return v
+
+    with pytest.raises(TypeError, match=r'_RebuildChild\.x attaches the constraint'):
+        _ = _RebuildChild.model_rebuild()
+
+
+def test_skip_inherited_overridden_field_serializer_return_type_rejected() -> None:
+    """B1 regression: overriding a @field_serializer with same name/info but union-constrained return annotation must be rejected."""
+    class _SerBase(SQLModelBase):
+        x: int
+
+        @field_serializer('x')
+        def ser_x(self, v: int) -> int:
+            return v
+
+    # 1. Re-decorated override with identical decorator info (return_type=PydanticUndefined)
+    with pytest.raises(TypeError, match=r'_SerChildRedec\.x attaches the constraint'):
+        class _SerChildRedec(_SerBase):
+            @field_serializer('x')
+            @typing.override
+            def ser_x(self, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    # 2. Plain method override without repeating @field_serializer
+    with pytest.raises(TypeError, match=r'_SerChildPlain\.x attaches the constraint'):
+        class _SerChildPlain(_SerBase):
+            @typing.override
+            def ser_x(self, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    # 3. Overridden wildcard '*' @field_serializer
+    class _WildSerBase(SQLModelBase):
+        x: int
+
+        @field_serializer('*')
+        def ser_all(self, v: int) -> int:
+            return v
+
+    with pytest.raises(TypeError, match=r'_WildSerChild\.x attaches the constraint'):
+        class _WildSerChild(_WildSerBase):
+            @field_serializer('*')
+            @typing.override
+            def ser_all(self, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
+    # 4. @classmethod @field_serializer: inherited unchanged still passes (and is skipped), overridden with bad return rejected
+    calls = 0
+
+    class _ClsSerHook:
+        def __get_pydantic_core_schema__(
+            self, source: Any, handler: GetCoreSchemaHandler,
+        ) -> core_schema.CoreSchema:
+            nonlocal calls
+            calls += 1
+            return handler(source)
+
+    _cls_hook = _ClsSerHook()
+
+    class _ClsSerBase(SQLModelBase):
+        x: Annotated[int, _cls_hook]
+
+        @field_serializer('x')
+        @classmethod
+        def ser_x(cls, v: int) -> int:
+            return v
+
+    assert calls == 3
+
+    class _ClsSerSame(_ClsSerBase):
+        pass
+
+    assert calls == 4  # unchanged classmethod serializer must still hit the skip fast path
+    assert _ClsSerSame(x=1).x == 1
+
+    with pytest.raises(TypeError, match=r'_ClsSerOverridden\.x attaches the constraint'):
+        class _ClsSerOverridden(_ClsSerBase):
+            @field_serializer('x')
+            @classmethod
+            @typing.override
+            def ser_x(cls, v: int) -> Annotated[bool | int, PydanticField(ge=1)]:
+                return v
+
 
 
 
